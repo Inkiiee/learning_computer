@@ -14,6 +14,7 @@ namespace storage::flip_flop_memory{
         inline std::uint8_t clock_d_latch(std::uint8_t d, std::uint8_t clock){
             master_pre_ = d_latch(master_pre_, d, !clock);
             slave_pre_ = d_latch(slave_pre_, master_pre_, clock);
+            return slave_pre_;
         }
         inline std::uint8_t out() const {
             return slave_pre_;
@@ -42,7 +43,7 @@ namespace storage::flip_flop_memory{
             load &= 0x01;
             clock &= 0x01;
             
-            bits_t result;
+            bits_t result{};
             for(std::size_t i = 0; i < SIZE; i++){
                 auto bit = data_in[i] & 0x01;
                 auto pre_bit = bits_[i].out();
@@ -53,7 +54,7 @@ namespace storage::flip_flop_memory{
             return result;
         }
         inline bits_t<SIZE> out() const {
-            bits_t<SIZE> result;
+            bits_t<SIZE> result{};
             for(std::size_t i=0; i<SIZE; i++)
                 result[i] = bits_[i].out();
             return result;
@@ -62,7 +63,7 @@ namespace storage::flip_flop_memory{
         std::array<DFlipFlop, SIZE> bits_;
 
         inline static std::uint8_t mux(std::uint8_t load, std::uint8_t data_in, std::uint8_t pre){
-            return ((load & 0x01) & (data_in & 0x01)) | (((!load) & 0x01) | (pre & 0x01));
+            return ((load & 0x01) & (data_in & 0x01)) | (((!load) & 0x01) & (pre & 0x01));
         }
     };
 }
