@@ -43,7 +43,7 @@ namespace alu::algebra{
         }
         
         std::uint8_t o = (!(msb_a ^ msb_b)) & (msb_a ^ result[0]);
-        std::uint8_t flags = (result[0] << n_offset) | ((!z) << z_offset) | (c << c_offset) | (o << o_offset);
+        std::uint8_t flags = (result[0] << n_offset) | ((!z) << z_offset) | ((c ^ s) << c_offset) | (o << o_offset);
         return {result, flags};
     }
 }
