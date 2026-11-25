@@ -49,7 +49,7 @@ namespace storage::flip_flop_memory{
                 auto bit = data_in[i] & 0x01;
                 auto pre_bit = bits_[i].out();
 
-                std::uint8_t next = mux(load, bit, pre_bit);
+                std::uint8_t next = mux(pre_bit, bit, load);
                 result[i] = bits_[i].clock_d_latch(next, clock);
             }
             return result;
