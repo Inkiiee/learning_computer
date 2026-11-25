@@ -3,11 +3,12 @@
 
 #include <cstdint>
 
-#include "types/common_types.h"
+#include "common/common_types.h"
+#include "common/common_functions.h"
 
 namespace storage::flip_flop_memory{
-    using common::types::bits_adder_result_t;
     using common::types::bits_t;
+    using common::functions::mux;
 
     class DFlipFlop{
     public:
@@ -43,7 +44,7 @@ namespace storage::flip_flop_memory{
             load &= 0x01;
             clock &= 0x01;
             
-            bits_t result{};
+            bits_t<SIZE> result{};
             for(std::size_t i = 0; i < SIZE; i++){
                 auto bit = data_in[i] & 0x01;
                 auto pre_bit = bits_[i].out();
@@ -61,10 +62,6 @@ namespace storage::flip_flop_memory{
         }
     private:
         std::array<DFlipFlop, SIZE> bits_;
-
-        inline static std::uint8_t mux(std::uint8_t load, std::uint8_t data_in, std::uint8_t pre){
-            return ((load & 0x01) & (data_in & 0x01)) | (((!load) & 0x01) & (pre & 0x01));
-        }
     };
 }
 #endif

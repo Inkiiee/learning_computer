@@ -1,6 +1,7 @@
 #ifndef COMMON_TYPE_C_H
 #define COMMON_TYPE_C_H
 
+#include <cstdint>
 #include <array>
 
 namespace common::types{

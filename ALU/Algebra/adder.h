@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <utility>
 
-#include "types/common_types.h"
+#include "common/common_types.h"
 
 namespace alu::algebra{
     using common::types::bits_adder_result_t;
