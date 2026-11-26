@@ -12,21 +12,31 @@
 namespace alu{
     using common::functions::mux;
     using common::types::bits_t;
-    using common::types::bits_adder_result_t;
+    using common::types::bits_cal_result_t;
 
     template <std::size_t SIZE>
-    inline bits_t<SIZE> alu_cal(const bits_t<SIZE>& operand1, const bits_t<SIZE>& operand2, const bits_t<3>& op){
-        bits_t<SIZE> result{};
+    inline bits_cal_result_t<SIZE> alu_cal(const bits_t<SIZE>& operand1, const bits_t<SIZE>& operand2, const bits_t<5>& op){
+        auto al_v = algebra::adder<SIZE>(operand1, operand2, bits_t<3>(op.data));
+        auto sh_v = shift::logical_shift(operand1, operand2, bits_t<3>(op.data));
+        auto lo_v = logic::logic_cal(operand1, operand2, bits_t<3>(op.data));
 
-        auto al_v = algebra::adder<SIZE>(operand1, operand2, op[2]).first;
-        auto sh_v = shift::logical_shift(operand1, operand2, op[2]);
-        auto lo_v = logic::logic_cal(operand1, operand2, bits_t<2>{op[1], op[2]});
-
+        bits_t<SIZE> result;
         for(std::size_t i = 0; i < SIZE; i++){
-            result[i] = mux(mux(al_v[i], sh_v[i], op[1]), lo_v[i], op[0]);
+            std::uint8_t al_b = al_v.first.get_bit(i);
+            std::uint8_t sh_b = sh_v.first.get_bit(i);
+            std::uint8_t lo_b = lo_v.first.get_bit(i);
+            result.set_bit(i, mux(mux(al_b, sh_b, op.get_bit(3)), lo_b, op.get_bit(4)));
         }
-        return result;
-    } 
+
+        bits_t<4> nzco;
+        for(std::size_t i = 0; i < 4; i++){
+            std::uint8_t al_nzco = al_v.second.get_bit(i);
+            std::uint8_t sh_nzco = sh_v.second.get_bit(i);
+            std::uint8_t lo_nzco = lo_v.second.get_bit(i);
+            nzco.set_bit(i, mux(mux(al_nzco, sh_nzco, op.get_bit(3)), lo_nzco, op.get_bit(4)));
+        }
+        return {result, nzco};
+    }
 }
 
 #endif

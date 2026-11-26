@@ -44,20 +44,20 @@ namespace storage::flip_flop_memory{
             load &= 0x01;
             clock &= 0x01;
             
-            bits_t<SIZE> result{};
+            bits_t<SIZE> result;
             for(std::size_t i = 0; i < SIZE; i++){
-                auto bit = data_in[i] & 0x01;
+                auto bit = data_in.get_bit(i);
                 auto pre_bit = bits_[i].out();
 
                 std::uint8_t next = mux(pre_bit, bit, load);
-                result[i] = bits_[i].clock_d_latch(next, clock);
+                result.set_bit(i, bits_[i].clock_d_latch(next, clock));
             }
             return result;
         }
         inline bits_t<SIZE> out() const {
-            bits_t<SIZE> result{};
+            bits_t<SIZE> result;
             for(std::size_t i=0; i<SIZE; i++)
-                result[i] = bits_[i].out();
+                result.set_bit(i, bits_[i].out());
             return result;
         }
     private:
