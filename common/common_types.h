@@ -2,7 +2,8 @@
 #define COMMON_TYPE_C_H
 
 #include <cstdint>
-#include <array>
+#include <cstddef>
+#include <utility>
 
 namespace common::types{
     constexpr inline std::uint8_t n_offset = 3;

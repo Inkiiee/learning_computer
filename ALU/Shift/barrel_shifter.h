@@ -21,7 +21,7 @@ namespace alu::shift{
         while(term < SIZE){
             bits_t<SIZE> temp;
             for(int i=0; i < SIZE; i++){
-                std::uint8_t left_bit = (i - term < 0) ? 0x00 : result.get_bit(i - term);
+                std::uint8_t left_bit = (i - term < 0) ? mux(0x00, result.get_bit(SIZE + i - term), flags.get_bit(0)) : result.get_bit(i - term);
 
                 // rotation이 set되어있으면 회전 값을 선택.
                 // rotation이 set되지않았고 sign이 set되어있으면 msb를 선택

@@ -2,6 +2,7 @@
 #define D_FLIP_FLOP_C_H
 
 #include <cstdint>
+#include <array>
 
 #include "common/common_types.h"
 #include "common/common_functions.h"
