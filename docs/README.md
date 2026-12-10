@@ -1,0 +1,75 @@
+# ARM64 CPU Simulator 문서
+
+게이트·멀티플렉서(`mux`/`dmux`)와 마스터-슬레이브 D-FlipFlop 레지스터 기반으로 설계한 C++17 **ARMv8-A (AArch64) 정수 CPU 시뮬레이터** 문서 모음입니다.
+
+---
+
+## 문서 목차
+
+| 문서 | 내용 |
+|---|---|
+| [architecture.md](architecture.md) | 전체 하드웨어 계층 구조, `bits_t`/`mux`·`dmux`, `DFlipFlop` 레지스터 파일, 4-way ALU `op` 인코딩, CU 제어 신호 레이아웃, 멀티사이클 마이크로옵 FSM(`MUL`/`DIV`), Exclusive 모니터 |
+| [isa_support.md](isa_support.md) | ARMv8-A A64 분류별 지원 명령어·별칭·사이클 수, 예외/정렬 검사 규칙, 미지원 ISA 영역 |
+| [roadmap_linux.md](roadmap_linux.md) | 리팩터링·ELF64/디스어셈블러 확장 및 ARM64 리눅스 커널 부팅을 위한 단계별 로드맵 |
+
+---
+
+## 프로젝트 구조
+
+```text
+.
+├── arm64_cpu.cpp                 # 진입점: 내장 ISA 자가 테스트, 데모 2종, raw .bin CLI 실행기
+├── common/
+│   ├── common_types.h            # bits_t<SIZE> (1..64비트 자동 마스킹), NZCV 오프셋
+│   └── common_functions.h        # mux / mux4..64, dmux / dmux4..64 조합 회로
+├── Register/
+│   └── D_flip_flop/
+│       └── flip_flop.h           # SR/D-Latch, Master-Slave DFlipFlop, BitsRegister<SIZE>
+├── ALU/
+│   ├── alu.h                     # 5비트 op[4:0] 기반 4-way ALU 통합 라우터
+│   ├── Algebra/adder.h           # Full-Adder 기반 가감산기 (ADD/SUB/ADC/SBC, NZCV 생성)
+│   ├── Shift/barrel_shifter.h    # 배럴 시프터 (LSL/LSR/ASR/ROR/ROL)
+│   ├── Logic/logic.h             # 비트 논리 연산기 (AND/BIC/ORR/ORN/EOR/EON/NOT)
+│   └── BitManip/bit_manip.h      # 비트 조작기 (RBIT/REV16/REV32/REV/CLZ/CLS)
+├── Memory/
+│   └── ram.h                     # Little-Endian 바이트 배열 RAM (기본 64KB, 경계 검사)
+├── CU/
+│   └── arm_64_cu.h               # ARM64 Control Unit (Fetch/Decode/Execute, 멀티사이클 FSM, 시스템·원자 연산)
+└── docs/                         # 설계·ISA·로드맵 문서
+```
+
+---
+
+## 빌드 및 실행
+
+표준 C++17 헤더만 사용하므로 별도 외부 라이브러리 없이 빌드할 수 있습니다.
+
+### MSVC (Windows Developer Command Prompt)
+```bat
+cl.exe /nologo /O2 /std:c++17 /utf-8 /W4 /EHsc /I . arm64_cpu.cpp /Fe:arm64_cpu.exe
+```
+
+### GCC / Clang
+```bash
+g++ -O2 -std=c++17 -Wall -Wextra -I . arm64_cpu.cpp -o arm64_cpu
+```
+
+### 실행 모드
+
+1. **기본 모드 (자가 테스트 + 데모 2종)**
+   ```bash
+   ./arm64_cpu
+   ```
+   - `run_self_tests()`: Immediate/Register, `Bitfield`/`EXTR`, `CSEL`, `BitManip`, 멀티사이클 `MUL`/`UDIV` `PC` stall, `LDAXR`/`STLXR` 경합 재시도, 비정렬 접근 거부, `CAS`, `MRS`/`MSR` 검증.
+   - **Demo 1**: RAM fetch + 스택 프레임(`STP`/`LDP`) + `SVC` 출력/종료로 재귀 `sum(10)` 실행 (`X0 = 55`, `SP` 복원, 98사이클).
+   - **Demo 2**: 멀티사이클 `MUL`(+97사이클) / `UDIV`(+129사이클) + `CLZ`/`REV` 명령어별 사이클 트레이스.
+
+2. **Raw ARM64 `.bin` 실행 모드**
+   ```bash
+   ./arm64_cpu program.bin [--trace] [--max-cycles 1000000]
+   ```
+   - 4바이트 배수 크기의 Little-Endian AArch64 flat 바이너리를 RAM `0x0000`에 적재하고 `SP = RAM 크기 - 0x1000`으로 초기화한 뒤 실행합니다.
+   - 기본 `SVC #0`은 데모 핸들러입니다. Linux AArch64와 같이 `X8`에 호출 번호를 두며, 아래 세 동작을 처리합니다.
+     - `X8 = 1`은 프로젝트 전용 호출로, `X0`의 정수를 10진수와 16진수로 출력합니다.
+     - `X8 = 64`는 `write` 번호를 사용합니다. RAM의 `X1` 주소부터 최대 `X2`바이트를 표준 출력으로 보내고, 출력한 바이트 수를 `X0`에 반환합니다. 입력 `X0`의 파일 디스크립터는 무시합니다.
+     - `X8 = 93`은 `exit` 번호를 사용합니다. CPU를 정지시키고 `X0`의 하위 16비트를 정지 코드로 저장합니다.
