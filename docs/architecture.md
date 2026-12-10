@@ -1,0 +1,119 @@
+# ARM64 CPU 아키텍처 설계
+
+이 프로젝트는 가능한 한 실제 디지털 논리 회로의 동작 방식을 C++17로 모사하는 것을 목표로 합니다.
+- 레지스터 파일은 **SR/D-Latch → Master-Slave D-FlipFlop → `BitsRegister<SIZE>`** 계층으로 구성합니다.
+- 데이터패스 선택은 `if`/`switch` 대신 **`mux`/`mux4`/`mux8`/`mux32`/`mux64`**와 **`dmux32`** 조합 회로를 사용합니다.
+- 곱셈·나눗셈은 C++ `*`/`/` 연산자 없이 **CU 내부 멀티사이클 마이크로옵 FSM**이 매 클록 기존 `alu::alu_cal`을 1회씩 호출해 완료합니다.
+- 메인 메모리(`Ram`)는 실용성과 단순성을 위해 Little-Endian 바이트 배열(`std::vector<std::uint8_t>`)로 구현합니다.
+
+---
+
+## 1. 전체 데이터패스 개요
+
+```mermaid
+flowchart LR
+    RAM["Ram (Byte Array, LE)"] -->|try_fetch / read32| DEC["Arm64Cu::decode (6-way Parallel + mux)"]
+    DEC -->|cu_result_t| EXEC["Arm64Cu::execute"]
+    REGS["Register File (X0..X30, SP, PC, NZCV, TPIDR_EL0)"] -->|mux32 read1/read2| DEC
+    EXEC -->|32/64-bit op[4:0]| ALU["alu::alu_cal (Adder / Shifter / Logic / BitManip)"]
+    ALU -->|result + NZCV| EXEC
+    EXEC -->|dmux32 write + tick| REGS
+    EXEC <-->|Load / Store / Pair / Excl / CAS| RAM
+    EXEC <-->|MUL / DIV 1-op/cycle| FSM["Micro-op FSM (uop_)"]
+    FSM -->|1 alu_cal per cycle| ALU
+```
+
+---
+
+## 2. 기본 타입 및 조합 회로 (`common/`)
+
+### `common::types::bits_t<SIZE>` (`common/common_types.h`)
+- `static_assert(SIZE >= 1 && SIZE <= 64)`로 비트 폭을 컴파일 타임에 검증합니다.
+- `mask = (~std::uint64_t{0}) >> (64 - SIZE)`를 생성자에서 적용해 `SIZE` 이상의 상위 비트가 항상 `0`으로 유지됩니다.
+- `NZCV` 플래그 비트 위치: `n_offset = 3`, `z_offset = 2`, `c_offset = 1`, `o_offset = 0`.
+
+### 멀티플렉서 / 디멀티플렉서 (`common/common_functions.h`)
+- 1비트 `mux(in1, in2, signal)` 및 트리형 `mux4`, `mux8`, `mux16`, `mux32`, `mux64`.
+- 1비트 `dmux(in, sel)` 및 트리형 `dmux4`, `dmux8`, `dmux16`, `dmux32`, `dmux64`.
+
+---
+
+## 3. 레지스터 계층 (`Register/D_flip_flop/flip_flop.h`)
+
+- **`DFlipFlop`**: `nor` 게이트 → `sr_latch` → `d_latch` → 마스터(`!clock`)·슬레이브(`clock`) 2단 래치로 구성됩니다.
+- **`BitsRegister<SIZE>`**: `std::array<DFlipFlop, SIZE>`로 구성되며, `tick(data_in, load, 0)` 후 `tick(data_in, load, 1)` 상승 에지로 값을 래치합니다.
+- **레지스터 파일 접근 (`Arm64Cu`)**:
+  - 보유 레지스터: `generic_regs_[31]` (`X0..X30`), `sp_reg_`, `pc_reg_`, `nzcv_reg_` (4비트), `tpidr_el0_reg_`.
+  - **읽기 (`read1`/`read2`)**: 주소는 `bits_t<6>`(`bit[5] = w = !sf`, `bits[4:0] = 레지스터 번호`). 64비트 각 비트 열마다 32개 레지스터(`0..30` + `31=XZR 또는 SP`)를 `mux32`로 선택하고 `w == 1`이면 상위 32비트를 `0`으로 마스킹합니다.
+  - **쓰기 (`write`)**는 모든 레지스터에 클록을 전달합니다. `dmux32(load, reg_idx)`는 선택된 레지스터의 쓰기 인에이블만 활성화합니다. 인덱스 31은 해당 명령이 SP 쓰기를 허용할 때만 SP를 갱신합니다. `w == 1`이면 상위 32비트를 0으로 채워 기록합니다.
+
+---
+
+## 4. 4-Way ALU (`ALU/alu.h`)
+
+`alu::alu_cal<SIZE>(operand1, operand2, bits_t<5> op)`는 4개 서브 유닛을 병렬 평가한 뒤 `op[4:3]`으로 결과를 `mux` 선택하고 `{result, nzcv}`를 반환합니다.
+
+| `op[4:3]` | 유닛 | 파일 | `op[2:0]` 세부 인코딩 |
+|---|---|---|---|
+| `00` | **Algebra** | `ALU/Algebra/adder.h` | `[2]=sub`, `[1]=with_carry`, `[0]=pre_c` (`ADD`/`SUB`/`ADC`/`SBC`, ARM64 호환 `N,Z,C,V`) |
+| `01` | **Shift** | `ALU/Shift/barrel_shifter.h` | `[2]=left`, `[1]=sign`, `[0]=rotation` (`LSL=100`, `LSR=000`, `ASR=010`, `ROR=001`, `ROL=101`) |
+| `10` | **Logic** | `ALU/Logic/logic.h` | `[2]=not_op2`, `[1:0]=op` (`00=AND/BIC`, `01=ORR/ORN`, `10=EOR/EON`, `11=NOT`, `C=0, V=0`) |
+| `11` | **BitManip** | `ALU/BitManip/bit_manip.h` | `000=RBIT`, `001=REV16`, `010=REV32(32b REV)`, `011=REV(64b)`, `100=CLZ`, `101=CLS` |
+
+---
+
+## 5. Control Unit (`CU/arm_64_cu.h`)
+
+### 5.1 최상위 디코드 트리 (`decode`)
+ARMv8-A A64 최상위 인코딩(`bits[28:25]`)에 따라 6개 디코더 결과를 병렬 생성하고 `mux_cu_result` 트리로 선택합니다.
+
+| `bits[28:25]` | 디코더 메서드 | 분류 |
+|---|---|---|
+| `00xx` | `reserved_decode` | Reserved / SVE (미지원) |
+| `100x` | `imm_decode` | Data Processing — Immediate |
+| `101x` | `branch_system_decode` | Branches, Exception Generating & System |
+| `x1x0` | `loads_and_store_decode` | Loads & Stores |
+| `x101` | `data_processing_decode` | Data Processing — Register |
+| `x111` | `fp_simd_decode` | FP & SIMD (미지원) |
+
+### 5.2 디코드 출력 제어 구조 (`cu_result_t`)
+`decode()`가 `execute()`로 넘기는 제어 번들입니다.
+
+- **`op1`, `op2`** (`bits_t<64>`): 주 ALU 입력 피연산자(메모리 명령어에서는 `base`와 `offset`).
+- **`options`** (`bits_t<16>`):
+  - `[4:0]`: `alu_op` (`alu_cal`에 직접 전달)
+  - `[9:5]`: `rd` (목적지 레지스터 / `CCMP`·`CCMN` 거짓 분기 및 `MSR NZCV` 시 `[8:5]=즉시값 NZCV`)
+  - `[10]`: `sf` (`1`=64비트 `X`, `0`=32비트 `W`)
+  - `[11]`: `set_flags` (`NZCV` 갱신 여부)
+  - `[12]`: `reg_write` (`Rd` 기록 여부)
+  - `[13]`: `rd_is_sp` (`reg_write=1`이면 `Rd==31 → SP`, `reg_write=0 & set_flags=1`이면 `NZCV` 직접 기록)
+  - `[14]`: `pc_write` (`ALU` 결과를 `PC`에 기록; `reg_write=1` 동시 설정 시 `Rd`에는 `PC+4` 기록 → `BL`/`BLR`)
+  - `[15]`: `unsupported` (`1`=미지원·미정의·실행 거절)
+- **`mem`** (`cu_mem_t`): `store_val`, `store_val2`, `rn`(writeback 대상), `rt2`(Pair 2번째 대상), `ctrl` (`bits_t<11>`: `is_mem`, `is_store`, `is_pair`, `size_code[1:0]`, `sign_ext`, `writeback`, `post_index`, `is_excl`, `is_cas`, `is_ordered`).
+- **`mcycle`** (`cu_mcycle_t`): `op3`(`Ra` 누적값), `ctrl` (`bits_t<4>`: `is_mcycle`, `kind[1:0]`, `sub_or_signed`).
+- **`sys`** (`cu_sys_t`): `imm16`, `ctrl` (`bits_t<4>`: `is_sys`, `sys_op[2:0]` — `HLT`/`BRK`/`SVC`/`MSR_TPIDR_EL0`/`CLREX`).
+
+### 5.3 멀티사이클 마이크로옵 FSM (`uop_`)
+곱셈·나눗셈 명령어가 `execute()`에 진입하면 `PC` 증가를 멈추고(`is_busy() == true`), 아키텍처 레지스터(`X0..X30`)와 분리된 내부 임시 레지스터(`reg_a`, `reg_b`, `reg_acc`, `reg_q`, `iter`, `phase`)를 사용해 **매 클록 `alu::alu_cal`을 정확히 1회씩** 실행합니다.
+
+| 시퀀스 (`kind`) | 대상 명령어 | 비트당 동작 (1 ALU op / cycle) | 완료 사이클 (dispatch 포함) |
+|---|---|---|---|
+| `MUL_ACC` (`0`) | `MADD`/`MSUB`/`MUL`/`SMADDL`/`UMADDL` 등 | 조건부 `ADD`/`SUB` → `a LSL 1` → `b LSR 1` | 32비트 `97`, 64비트 `193` |
+| `MUL_HIGH` (`1`) | `UMULH`, `SMULH` | 128비트 우시프트 곱셈 + (`SMULH` 2사이클 부호 보정) | `UMULH` `193`, `SMULH` `195` |
+| `DIV` (`2`) | `UDIV`, `SDIV` | 복원 나눗셈(`rem LSL 1` → `divd LSL 1` → `SUB` 복원 → `q LSL 1`) + (`SDIV` 부호 처리 3사이클) | 32b `UDIV` `129` / `SDIV` `132`<br>64b `UDIV` `257` / `SDIV` `260` |
+
+### 5.4 실행 인터페이스 및 Exclusive 모니터
+- `step_cycle()`: 정확히 **1클록** 진행(멀티사이클 진행 중이면 마이크로옵 1회 수행, 새 명령 fetch 안 함).
+- `step()`: 명령어 **1개가 완전히 끝날 때까지** 실행.
+- `run(max_cycles)`: `HLT`/`BRK`/오류 또는 최대 사이클 도달까지 RAM에서 `try_fetch()`하며 실행.
+- `HLT`/`BRK` 정지 시 `PC`는 해당 명령어에 머물며, `resume()` 호출 시 기본적으로 다음 명령(`PC + 4`)에서 재개합니다. 정지 중 `set_pc()`를 호출하면 지정한 주소에서 재개합니다.
+- **로컬 Exclusive 모니터**: `LDXR`/`LDXP`가 `(excl_valid_, excl_addr_, excl_size_)`를 설정하고, `STXR`/`STXP`는 주소·크기 일치 시에만 메모리에 기록 후 `Ws = 0`(성공) / `1`(실패)을 반환합니다. `CLREX` 또는 감시 영역과 겹치는 일반 Store가 발생하면 모니터가 해제됩니다.
+
+---
+
+## 6. 메모리 (`Memory/ram.h`)
+
+- `storage::memory::Ram`: 기본 64KB (`std::vector<std::uint8_t>`), Little-Endian 1/2/4/8바이트 읽기·쓰기.
+- `contains(addr, bytes)`로 오버플로 없이 범위 검증 수행.
+- `Arm64Cu::try_fetch()`는 4바이트 정렬(`(PC & 3) == 0`) 및 범위 검증 통과 시에만 명령어를 인출합니다.
+- `Arm64Cu::execute()`는 `LDAR`/`STLR`, `LDXR`/`STXR`/`LDXP`/`STXP`, `CAS`에 대해 접근 크기 기준 자연 정렬(`(addr & (access_bytes - 1)) == 0`)을 검사합니다.
