@@ -13,8 +13,12 @@ namespace common::types{
 
     template <std::size_t SIZE>
     struct bits_t{
+        static_assert(SIZE >= 1 && SIZE <= 64, "SIZE must be between 1 and 64");
+
+        static constexpr std::size_t bit_count = SIZE;
+        static constexpr std::uint64_t mask = (~std::uint64_t{0}) >> (64 - SIZE);
+
         std::uint64_t data = 0;
-        std::size_t bit_count = SIZE;
         inline void set_bit(std::size_t b, std::uint8_t val){
             if(b >= SIZE) return;
             data ^= (((data >> b) & 0x01) << b);
@@ -29,7 +33,7 @@ namespace common::types{
         }
 
         bits_t(): data{0} {}
-        bits_t(std::uint64_t d): data{d} {}
+        bits_t(std::uint64_t d): data{d & mask} {}
     };
 
     template<std::size_t SIZE>

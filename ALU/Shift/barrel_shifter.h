@@ -18,18 +18,18 @@ namespace alu::shift{
         std::size_t op2_idx = 0;
         bits_t<SIZE> result = operand1;
 
-        while(term < SIZE){
+        while(term < static_cast<int>(SIZE)){
             bits_t<SIZE> temp;
-            for(int i=0; i < SIZE; i++){
+            for(int i = 0; i < static_cast<int>(SIZE); i++){
                 std::uint8_t left_bit = (i - term < 0) ? mux(0x00, result.get_bit(SIZE + i - term), flags.get_bit(0)) : result.get_bit(i - term);
 
+                // 범위를 벗어나는 시프트이면 회전/부호/0 중 선택.
                 // rotation이 set되어있으면 회전 값을 선택.
                 // rotation이 set되지않았고 sign이 set되어있으면 msb를 선택
                 // rotation과 sign이 모두 set되지 않았으면 0x00을 선택.
-                std::uint8_t base_right = mux(mux(0x00, operand1.get_msb(), flags.get_bit(1)), result.get_bit(i + term - SIZE), flags.get_bit(0));
-
-                // 범위를 벗어나는 회전이면 base_right 비트를 선택.
-                std::uint8_t right_bit = (i + term >= SIZE) ? base_right : result.get_bit(i + term);
+                std::uint8_t right_bit = (i + term >= static_cast<int>(SIZE))
+                    ? mux(mux(0x00, operand1.get_msb(), flags.get_bit(1)), result.get_bit(i + term - SIZE), flags.get_bit(0))
+                    : result.get_bit(i + term);
                 std::uint8_t in2 = mux(right_bit, left_bit, flags.get_bit(2)) & 0x01;
                 std::uint8_t in1 = result.get_bit(i);
 
