@@ -276,6 +276,32 @@ void run_mul_div_trace_demo() {
     dump_registers(cpu);
 }
 
+void print_execution_error(const CycleResult& cycle, std::uint64_t pc) {
+    std::cerr << "Execution error at PC=0x" << std::hex << pc << std::dec << ": ";
+    switch (cycle.status) {
+    case CycleStatus::unaligned_pc:
+        std::cerr << "instruction address is not 4-byte aligned";
+        break;
+    case CycleStatus::fetch_out_of_bounds:
+        std::cerr << "instruction fetch is outside RAM";
+        break;
+    case CycleStatus::unsupported_instruction:
+        std::cerr << "unsupported instruction 0x" << std::hex << cycle.instruction.data << std::dec;
+        break;
+    case CycleStatus::data_out_of_bounds:
+        std::cerr << "data access is outside RAM";
+        break;
+    case CycleStatus::unaligned_data:
+        std::cerr << "data address does not meet the instruction's alignment requirement";
+        break;
+    case CycleStatus::success:
+    case CycleStatus::halted:
+        std::cerr << "unexpected cycle status";
+        break;
+    }
+    std::cerr << '\n';
+}
+
 int run_binary_file(const std::string& path, bool trace, std::uint64_t max_cycles) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) {
@@ -284,6 +310,11 @@ int run_binary_file(const std::string& path, bool trace, std::uint64_t max_cycle
     }
 
     const std::streamsize byte_len = file.tellg();
+    if (byte_len > static_cast<std::streamsize>(Ram::default_size)) {
+        std::cerr << "Binary is too large for RAM (" << byte_len << " bytes, maximum "
+                  << Ram::default_size << " bytes).\n";
+        return 1;
+    }
     if (byte_len <= 0 || (byte_len % 4) != 0) {
         std::cerr << "Binary size must be a positive multiple of 4 bytes.\n";
         return 1;
@@ -304,35 +335,35 @@ int run_binary_file(const std::string& path, bool trace, std::uint64_t max_cycle
     cpu.set_pc(0x0000);
     cpu.set_sp(cpu.ram().size() - 0x1000);
 
-    if (trace) {
-        std::uint64_t executed = 0;
-        const auto has_budget = [&] { return max_cycles == 0 || executed < max_cycles; };
-        while (!cpu.is_halted() && has_budget()) {
-            const std::uint64_t pc_before = cpu.pc().data;
-            bits_t<32> cmd;
-            if (!cpu.try_fetch(cmd)) break;
-            const std::uint64_t cyc_before = cpu.total_cycles();
-            if (!cpu.step_cycle(cmd)) {
-                std::cerr << "Unsupported instruction 0x" << std::hex << cmd.data
-                          << " at PC=0x" << pc_before << std::dec << "\n";
-                break;
-            }
-            ++executed;
-            while (cpu.is_busy() && has_budget() && cpu.step_cycle()) {
-                ++executed;
-            }
+    const auto has_budget = [&] { return max_cycles == 0 || cpu.total_cycles() < max_cycles; };
+    while (!cpu.is_halted() && has_budget()) {
+        const std::uint64_t pc_before = trace ? cpu.pc().data : 0;
+        const std::uint64_t cyc_before = cpu.total_cycles();
+        auto cycle = cpu.step_cycle_result();
+        while (cycle.status == CycleStatus::success && cpu.is_busy() && has_budget()) {
+            cycle.status = cpu.step_cycle_result().status;
+        }
+        if (cycle.status != CycleStatus::success) {
+            print_execution_error(cycle, cpu.pc().data);
+            dump_registers(cpu);
+            return 1;
+        }
+        if (trace) {
             const std::uint64_t delta = cpu.total_cycles() - cyc_before;
             std::cout << "  PC=0x" << std::hex << std::setw(4) << std::setfill('0') << pc_before
-                      << " | INSN=0x" << std::setw(8) << cmd.data
+                      << " | INSN=0x" << std::setw(8) << cycle.instruction.data
                       << " | +" << std::dec << delta << " cyc";
             if (cpu.is_busy()) std::cout << " (in progress)";
             std::cout << "\n";
         }
-    } else {
-        cpu.run(max_cycles);
     }
 
     dump_registers(cpu);
+    if (!cpu.is_halted()) {
+        std::cerr << "Cycle limit reached (" << max_cycles << " cycles) at PC=0x"
+                  << std::hex << cpu.pc().data << std::dec << '\n';
+        return 2;
+    }
     return 0;
 }
 
