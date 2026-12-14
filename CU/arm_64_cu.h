@@ -116,6 +116,21 @@ namespace cu::arm64{
         cu_sys_t    sys;
     };
 
+    enum class CycleStatus{
+        success,
+        halted,
+        unaligned_pc,
+        fetch_out_of_bounds,
+        unsupported_instruction,
+        data_out_of_bounds,
+        unaligned_data
+    };
+
+    struct CycleResult{
+        CycleStatus status;
+        bits_t<32> instruction;
+    };
+
     class Arm64Cu{
     public:
         using SvcHandler = std::function<void(Arm64Cu&, std::uint16_t)>;
@@ -130,10 +145,7 @@ namespace cu::arm64{
         }
 
         inline bool try_fetch(bits_t<32>& command) const {
-            const auto address = pc_reg_.out().data;
-            if((address & 0x03) != 0 || !ram_.contains(address, 4)) return false;
-            command = ram_.read32(address);
-            return true;
+            return fetch_instruction(command) == CycleStatus::success;
         }
 
         inline cu_result_t decode(const bits_t<32>& command) const {
@@ -164,7 +176,15 @@ namespace cu::arm64{
         }
 
         inline bool execute(const cu_result_t& decoded_command){
-            if(halted_ || uop_.active || decoded_command.options.get_bit(opt_unsupported_offset)) return false;
+            if(halted_ || uop_.active) return false;
+            return execute_instruction(decoded_command) == CycleStatus::success;
+        }
+
+    private:
+        inline CycleStatus execute_instruction(const cu_result_t& decoded_command){
+            if(decoded_command.options.get_bit(opt_unsupported_offset)){
+                return CycleStatus::unsupported_instruction;
+            }
 
             // 예외/특수 시스템 명령어 처리 (HLT / BRK / SVC / MSR TPIDR_EL0)
             if(decoded_command.sys.ctrl.get_bit(sys_is_sys_offset)){
@@ -176,7 +196,7 @@ namespace cu::arm64{
                     halt_is_brk_ = (sop == sys_op_brk);
                     advance_pc_on_resume_ = true;
                     total_cycles_++;
-                    return true;
+                    return CycleStatus::success;
                 }
 
                 bits_t<64> pc_plus_4 = alu::algebra::adder<64>(pc_reg_.out(), bits_t<64>(4), bits_t<3>(0)).first;
@@ -186,7 +206,7 @@ namespace cu::arm64{
                     pc_reg_.tick(pc_plus_4, 1, 0);
                     pc_reg_.tick(pc_plus_4, 1, 1);
                     total_cycles_++;
-                    return true;
+                    return CycleStatus::success;
                 }
 
                 if(sop == sys_op_clrex){
@@ -194,7 +214,7 @@ namespace cu::arm64{
                     pc_reg_.tick(pc_plus_4, 1, 0);
                     pc_reg_.tick(pc_plus_4, 1, 1);
                     total_cycles_++;
-                    return true;
+                    return CycleStatus::success;
                 }
 
                 if(sop == sys_op_svc){
@@ -205,7 +225,7 @@ namespace cu::arm64{
                     if(svc_handler_){
                         svc_handler_(*this, imm16);
                     }
-                    return true;
+                    return CycleStatus::success;
                 }
             }
 
@@ -213,7 +233,7 @@ namespace cu::arm64{
             if(decoded_command.mcycle.ctrl.get_bit(mc_is_mcycle_offset)){
                 start_micro_op(decoded_command);
                 total_cycles_++;
-                return true;
+                return CycleStatus::success;
             }
 
             const bits_t<5> alu_op(decoded_command.options.data >> opt_alu_op_offset);
@@ -257,8 +277,10 @@ namespace cu::arm64{
             const std::size_t elem_bytes = std::size_t{1} << size_code.data;
             const auto access_bytes = elem_bytes * (is_pair ? 2 : 1);
             if(is_mem){
-                if(!ram_.contains(mem_addr.data, access_bytes)) return false;
-                if((is_excl || is_cas || is_ordered) && (mem_addr.data & (access_bytes - 1)) != 0) return false;
+                if(!ram_.contains(mem_addr.data, access_bytes)) return CycleStatus::data_out_of_bounds;
+                if((is_excl || is_cas || is_ordered) && (mem_addr.data & (access_bytes - 1)) != 0){
+                    return CycleStatus::unaligned_data;
+                }
             }
 
             const bits_t<64> mem_addr2 = alu::algebra::adder<64>(mem_addr, bits_t<64>(elem_bytes), bits_t<3>(0)).first;
@@ -332,9 +354,10 @@ namespace cu::arm64{
             pc_reg_.tick(next_pc, 1, 0);
             pc_reg_.tick(next_pc, 1, 1);
             total_cycles_++;
-            return true;
+            return CycleStatus::success;
         }
 
+    public:
         // 1클록 사이클 실행: 멀티사이클 진행 중이면 ALU 마이크로옵 1회 수행, 아니면 새 명령 1회 실행
         // 반환값: true = 정상 1사이클 진행, false = halt/fetch/decode/메모리 오류
         inline bool step_cycle(const bits_t<32>& command){
@@ -348,14 +371,20 @@ namespace cu::arm64{
         }
 
         inline bool step_cycle(){
-            if(halted_) return false;
+            return step_cycle_result().status == CycleStatus::success;
+        }
+
+        // 새 명령을 인출한 경우에만 instruction에 해당 명령어가 들어간다.
+        inline CycleResult step_cycle_result(){
+            if(halted_) return {CycleStatus::halted, {}};
             if(uop_.active){
                 execute_micro_op_cycle();
-                return true;
+                return {CycleStatus::success, {}};
             }
             bits_t<32> command;
-            if(!try_fetch(command)) return false;
-            return step_cycle(command);
+            const auto status = fetch_instruction(command);
+            if(status != CycleStatus::success) return {status, {}};
+            return {execute_instruction(decode(command)), command};
         }
 
         // 명령어 1개가 완전히 끝날 때까지 실행 (멀티사이클 명령어는 완료될 때까지 자동 사이클 진행)
@@ -521,6 +550,14 @@ namespace cu::arm64{
         bool excl_valid_ = false;
         std::uint64_t excl_addr_ = 0;
         std::uint8_t excl_size_ = 0;
+
+        inline CycleStatus fetch_instruction(bits_t<32>& command) const {
+            const auto address = pc_reg_.out().data;
+            if((address & 0x03) != 0) return CycleStatus::unaligned_pc;
+            if(!ram_.contains(address, 4)) return CycleStatus::fetch_out_of_bounds;
+            command = ram_.read32(address);
+            return CycleStatus::success;
+        }
 
         template <std::size_t SIZE>
         inline static bits_t<SIZE> mux_bits(const bits_t<SIZE>& a, const bits_t<SIZE>& b, std::uint8_t sel){

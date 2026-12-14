@@ -35,6 +35,8 @@
 │   └── ram.h                     # Little-Endian 바이트 배열 RAM (기본 64KB, 경계 검사)
 ├── CU/
 │   └── arm_64_cu.h               # ARM64 Control Unit (Fetch/Decode/Execute, 멀티사이클 FSM, 시스템·원자 연산)
+├── tests/
+│   └── test_cli.py                # raw 바이너리 실행 및 종료 코드 회귀 테스트
 └── docs/                         # 설계·ISA·로드맵 문서
 ```
 
@@ -69,7 +71,29 @@ g++ -O2 -std=c++17 -Wall -Wextra -I . arm64_cpu.cpp -o arm64_cpu
    ./arm64_cpu program.bin [--trace] [--max-cycles 1000000]
    ```
    - 4바이트 배수 크기의 Little-Endian AArch64 flat 바이너리를 RAM `0x0000`에 적재하고 `SP = RAM 크기 - 0x1000`으로 초기화한 뒤 실행합니다.
+   - 바이너리가 RAM 용량(65,536바이트)을 초과하면 파일 내용을 읽기 전에 거부합니다.
+   - 프로세스 종료 코드는 게스트 정지(`HLT`, `BRK`, `SVC exit`)에 `0`, 파일 적재·실행 오류에 `1`, 사이클 한도 도달에 `2`입니다. 게스트 정지 코드는 레지스터 상태와 함께 출력합니다. `--max-cycles 0`은 사이클 한도를 해제합니다.
    - 기본 `SVC #0`은 데모 핸들러입니다. Linux AArch64와 같이 `X8`에 호출 번호를 두며, 아래 세 동작을 처리합니다.
      - `X8 = 1`은 프로젝트 전용 호출로, `X0`의 정수를 10진수와 16진수로 출력합니다.
      - `X8 = 64`는 `write` 번호를 사용합니다. RAM의 `X1` 주소부터 최대 `X2`바이트를 표준 출력으로 보내고, 출력한 바이트 수를 `X0`에 반환합니다. 입력 `X0`의 파일 디스크립터는 무시합니다.
      - `X8 = 93`은 `exit` 번호를 사용합니다. CPU를 정지시키고 `X0`의 하위 16비트를 정지 코드로 저장합니다.
+
+## CLI 회귀 테스트
+
+저장소 루트에서 위의 명령으로 시뮬레이터를 빌드한 뒤, 실행 파일 경로를 테스트 스크립트에 전달합니다. 테스트에는 Python 3 표준 라이브러리만 사용합니다.
+
+Windows
+
+```powershell
+py -3 tests/test_cli.py ./arm64_cpu.exe
+```
+
+Linux
+
+```bash
+python3 tests/test_cli.py ./arm64_cpu
+```
+
+테스트는 임시 디렉터리에 AArch64 raw 바이너리를 생성해 17개 시나리오를 각각 일반 모드와 `--trace` 모드에서 실행합니다. 게스트 정지와 오류의 종료 코드, 사이클 한도에 걸린 멀티사이클 명령, 64KiB 적재 경계를 검증합니다.
+
+[GitHub Actions 워크플로](../.github/workflows/cli-tests.yml)는 `main` 브랜치에 푸시하거나 `main`을 대상으로 하는 PR을 열고 갱신할 때 Windows/MSVC와 Linux/GCC에서 같은 테스트를 실행합니다. GitHub의 Actions 탭에서 수동 실행도 할 수 있습니다.

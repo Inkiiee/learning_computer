@@ -1,0 +1,150 @@
+import argparse
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import unittest
+
+
+RAM_SIZE = 64 * 1024
+HLT_42 = 0xD4400540
+MOV_X1_1 = 0xD2800021
+MOV_X1_RAM_END = 0xD2A00021  # MOVZ X1, #1, LSL #16
+BR_X1 = 0xD61F0020
+
+
+def instructions(*words):
+    return struct.pack(f"<{len(words)}I", *words)
+
+
+class CliTests(unittest.TestCase):
+    executable = Path("arm64_cpu.exe" if os.name == "nt" else "arm64_cpu").resolve()
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="arm64-cli-")
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def check_binary(
+        self, name, program, *, args=(), exit_code=0, stdout="", stderr="", trace_text=""
+    ):
+        binary = self.directory / f"{name}.bin"
+        if program is not None:
+            binary.write_bytes(program)
+
+        for trace in (False, True):
+            with self.subTest(binary=name, trace=trace):
+                command = [str(self.executable), str(binary), *args]
+                if trace:
+                    command.append("--trace")
+                result = subprocess.run(
+                    command, capture_output=True, text=True, errors="replace", timeout=10
+                )
+                self.assertEqual(result.returncode, exit_code, result)
+                if stdout:
+                    self.assertIn(stdout, result.stdout)
+                else:
+                    self.assertEqual(result.stdout, "")
+                if stderr:
+                    self.assertIn(stderr, result.stderr)
+                else:
+                    self.assertEqual(result.stderr, "")
+                if trace and trace_text:
+                    self.assertIn(trace_text, result.stdout)
+                if not trace:
+                    self.assertNotIn(" | INSN=", result.stdout)
+
+    def test_guest_stop(self):
+        self.check_binary(
+            "hlt_at_limit", instructions(HLT_42), args=("--max-cycles", "1"),
+            stdout="Cycles=1 | Halted=yes (code=42",
+        )
+        self.check_binary(
+            "brk", instructions(0xD42000E0),  # BRK #7
+            stdout="Halted=yes (code=7, BRK)",
+        )
+        self.check_binary(
+            "svc_exit", instructions(0xD2800BA8, 0xD28006E0, 0xD4000001),  # exit(55)
+            stdout="Halted=yes (code=55",
+        )
+
+    def test_unsupported_instruction(self):
+        self.check_binary(
+            "unsupported", instructions(0), exit_code=1,
+            stdout="Cycles=0 | Halted=no", stderr="PC=0x0: unsupported instruction 0x0",
+        )
+
+    def test_fetch_errors(self):
+        self.check_binary(
+            "unaligned_pc", instructions(MOV_X1_1, BR_X1), exit_code=1,
+            stdout="Cycles=2 | Halted=no",
+            stderr="PC=0x1: instruction address is not 4-byte aligned",
+        )
+        self.check_binary(
+            "fetch_outside_ram", instructions(MOV_X1_RAM_END, BR_X1), exit_code=1,
+            stdout="Cycles=2 | Halted=no", stderr="PC=0x10000: instruction fetch is outside RAM",
+        )
+
+    def test_data_access_errors(self):
+        self.check_binary(
+            "ldr_outside_ram", instructions(MOV_X1_RAM_END, 0xF9400020),  # LDR X0, [X1]
+            exit_code=1, stdout="Cycles=1 | Halted=no",
+            stderr="PC=0x4: data access is outside RAM",
+        )
+        self.check_binary(
+            "unaligned_ldaxr", instructions(MOV_X1_1, 0xC85FFC22),  # LDAXR X2, [X1]
+            exit_code=1, stdout="Cycles=1 | Halted=no",
+            stderr="PC=0x4: data address does not meet the instruction's alignment requirement",
+        )
+
+    def test_cycle_limits(self):
+        self.check_binary(
+            "loop", instructions(0x14000000),  # B .
+            args=("--max-cycles", "2"), exit_code=2,
+            stdout="Cycles=2 | Halted=no", stderr="Cycle limit reached (2 cycles) at PC=0x0",
+        )
+        self.check_binary(
+            "unlimited", instructions(HLT_42), args=("--max-cycles", "0"),
+            stdout="Cycles=1 | Halted=yes (code=42",
+        )
+
+    def test_multicycle_instruction(self):
+        # MOVZ W1, #123; MOVZ W2, #45; MUL W0, W1, W2; HLT #42
+        program = instructions(0x52800F61, 0x528005A2, 0x1B027C20, HLT_42)
+        self.check_binary(
+            "mul_partial", program, args=("--max-cycles", "5"), exit_code=2,
+            stdout="Cycles=5 | Halted=no", stderr="Cycle limit reached (5 cycles) at PC=0x8",
+            trace_text="+3 cyc (in progress)",
+        )
+        self.check_binary(
+            "mul_complete", program, args=("--max-cycles", "100"),
+            stdout="Cycles=100 | Halted=yes (code=42", trace_text="+97 cyc",
+        )
+
+    def test_ram_capacity(self):
+        halt = instructions(HLT_42)
+        self.check_binary(
+            "fits_ram", halt + bytes(RAM_SIZE - len(halt)),
+            stdout="Cycles=1 | Halted=yes (code=42",
+        )
+        self.check_binary(
+            "exceeds_ram", halt + bytes(RAM_SIZE), exit_code=1,
+            stderr="Binary is too large for RAM (65540 bytes, maximum 65536 bytes).",
+        )
+
+    def test_invalid_files(self):
+        size_error = "Binary size must be a positive multiple of 4 bytes."
+        self.check_binary("empty", b"", exit_code=1, stderr=size_error)
+        self.check_binary("unaligned_size", b"x", exit_code=1, stderr=size_error)
+        self.check_binary("missing", None, exit_code=1, stderr="Failed to open binary file:")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run the ARM64 simulator CLI regression tests.")
+    parser.add_argument("executable", type=Path, help="Path to the built simulator")
+    args = parser.parse_args()
+    if not args.executable.is_file():
+        parser.error(f"simulator executable not found: {args.executable}")
+    CliTests.executable = args.executable.resolve()
+    unittest.main(argv=[parser.prog], verbosity=2)
