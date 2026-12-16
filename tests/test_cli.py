@@ -26,6 +26,11 @@ class CliTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
 
+    def run_cli(self, *args):
+        return subprocess.run(
+            [str(self.executable), *args], capture_output=True, text=True, errors="replace", timeout=10
+        )
+
     def check_binary(
         self, name, program, *, args=(), exit_code=0, stdout="", stderr="", trace_text=""
     ):
@@ -34,26 +39,38 @@ class CliTests(unittest.TestCase):
             binary.write_bytes(program)
 
         for trace in (False, True):
-            with self.subTest(binary=name, trace=trace):
-                command = [str(self.executable), str(binary), *args]
-                if trace:
-                    command.append("--trace")
-                result = subprocess.run(
-                    command, capture_output=True, text=True, errors="replace", timeout=10
-                )
-                self.assertEqual(result.returncode, exit_code, result)
+            cli_args = [str(binary), *args]
+            if trace:
+                cli_args.append("--trace")
+            gate = self.run_cli(*cli_args)
+            with self.subTest(binary=name, trace=trace, backend="gate"):
+                self.assertEqual(gate.returncode, exit_code, gate)
                 if stdout:
-                    self.assertIn(stdout, result.stdout)
+                    self.assertIn(stdout, gate.stdout)
                 else:
-                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(gate.stdout, "")
                 if stderr:
-                    self.assertIn(stderr, result.stderr)
+                    self.assertIn(stderr, gate.stderr)
                 else:
-                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(gate.stderr, "")
                 if trace and trace_text:
-                    self.assertIn(trace_text, result.stdout)
+                    self.assertIn(trace_text, gate.stdout)
                 if not trace:
-                    self.assertNotIn(" | INSN=", result.stdout)
+                    self.assertNotIn(" | INSN=", gate.stdout)
+            with self.subTest(binary=name, trace=trace, backend="perf"):
+                direct = self.run_cli("--perf", *cli_args)
+                self.assertEqual(direct.returncode, gate.returncode, direct)
+                self.assertEqual(direct.stderr, gate.stderr)
+                self.assertEqual(direct.stdout, gate.stdout)
+
+    def test_builtin_self_tests_and_demos(self):
+        gate = self.run_cli()
+        direct = self.run_cli("--perf")
+        self.assertEqual(gate.returncode, 0, gate)
+        self.assertEqual(direct.returncode, 0, direct)
+        self.assertIn("[PASS] Built-in ARM64 ISA self-tests passed.", gate.stdout)
+        self.assertEqual(direct.stdout, gate.stdout)
+        self.assertEqual(direct.stderr, gate.stderr)
 
     def test_guest_stop(self):
         self.check_binary(

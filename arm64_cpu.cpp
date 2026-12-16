@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "CU/arm_64_cu.h"
+#include "perf/arm64_cpu.h"
 
 using common::types::bits_t;
 using namespace common::types;
@@ -28,7 +29,8 @@ void print_nzcv(const bits_t<4>& flags) {
               << (flags.get_bit(o_offset) ? 'V' : '-');
 }
 
-void dump_registers(const Arm64Cu& cpu) {
+template <typename Cpu>
+void dump_registers(const Cpu& cpu) {
     std::cout << "=== Register State ===\n";
     for (std::uint8_t i = 0; i < 31; ++i) {
         const std::uint64_t val = cpu.read_x(i).data;
@@ -51,8 +53,9 @@ void dump_registers(const Arm64Cu& cpu) {
     std::cout << "\n";
 }
 
-void install_default_svc(Arm64Cu& cpu, bool quiet = false) {
-    cpu.set_svc_handler([quiet](Arm64Cu& c, std::uint16_t imm) {
+template <typename Cpu>
+void install_default_svc(Cpu& cpu, bool quiet = false) {
+    cpu.set_svc_handler([quiet](Cpu& c, std::uint16_t imm) {
         if (imm != 0) return;
         const std::uint64_t syscall_no = c.read_x(8).data;
         if (syscall_no == 1) {
@@ -83,10 +86,11 @@ void install_default_svc(Arm64Cu& cpu, bool quiet = false) {
     });
 }
 
+template <typename Cpu>
 void run_self_tests() {
     // 1. Immediate + Register 산술/논리/시프트/Bitfield/Extract/조건선택·비교
     {
-        Arm64Cu cpu;
+        Cpu cpu;
         cpu.step(bits_t<32>(0xD2824680U)); // MOVZ X0, #0x1234
         cpu.step(bits_t<32>(0xF2AACF00U)); // MOVK X0, #0x5678, LSL #16
         require(cpu.read_x(0).data == 0x56781234ULL, "MOVZ and MOVK");
@@ -116,7 +120,7 @@ void run_self_tests() {
 
     // 2. 멀티사이클 곱셈/나눗셈 (step_cycle PC stall 검증 포함)
     {
-        Arm64Cu cpu;
+        Cpu cpu;
         const std::uint32_t prog[] = {
             0x1B027C20U, // MUL W0, W1, W2  (97 cycles)
             0x1AC20803U, // UDIV W3, W0, W2 (129 cycles)
@@ -138,7 +142,7 @@ void run_self_tests() {
 
     // 3. 메모리, Exclusive LL/SC 경합 재시도, CAS, 시스템 레지스터(MRS/MSR)
     {
-        Arm64Cu cpu;
+        Cpu cpu;
         const std::uint32_t prog[] = {
             0xC85FFC22U, // 0x00: LDAXR X2, [X1]
             0x91000442U, // 0x04: ADD   X2, X2, #1
@@ -174,12 +178,37 @@ void run_self_tests() {
         require(!cpu.step_cycle(0xC85FFC22U) && !cpu.is_exclusive_active(), "reject unaligned LDAXR");
     }
 
+    {
+        Cpu cpu;
+        cpu.write_x(1, ~std::uint64_t{0});
+        cpu.write_x(2, 0x8000000000000000ULL);
+        cpu.step(0xB1000423U); // ADDS X3, X1, #1
+        require(cpu.read_x(3).data == 0 && cpu.nzcv().data == 0b0110, "ADDS carry");
+        cpu.step(0x9A1F03E4U); // ADC X4, XZR, XZR
+        require(cpu.read_x(4).data == 1, "ADC carry input");
+        cpu.step(0xF1000445U); // SUBS X5, X2, #1
+        require(cpu.read_x(5).data == 0x7FFFFFFFFFFFFFFFULL && cpu.nzcv().data == 0b0011, "SUBS overflow");
+        cpu.step(0x9AC10C47U); // SDIV X7, X2, X1
+        require(cpu.read_x(7).data == 0x8000000000000000ULL, "SDIV signed overflow");
+        cpu.write_x(8, ~std::uint64_t{0});
+        cpu.step(0x1ADF0C28U); // SDIV W8, W1, WZR
+        require(cpu.read_x(8).data == 0, "SDIV by zero and W-register write");
+        cpu.step(0x9B447C49U); // SMULH X9, X2, X4
+        require(cpu.read_x(9).data == ~std::uint64_t{0}, "SMULH negative product");
+        cpu.step(0x9BC17C2AU); // UMULH X10, X1, X1
+        require(cpu.read_x(10).data == 0xFFFFFFFFFFFFFFFEULL, "UMULH upper word");
+        cpu.step(0xDAC0142BU); // CLS X11, X1
+        cpu.step(0xDAC0004CU); // RBIT X12, X2
+        require(cpu.read_x(11).data == 63 && cpu.read_x(12).data == 1, "CLS and RBIT edge cases");
+    }
+
     std::cout << "[PASS] Built-in ARM64 ISA self-tests passed.\n\n";
 }
 
+template <typename Cpu>
 void run_recursive_sum_demo() {
     std::cout << "=== Demo 1: Recursive ARM64 sum(10) (RAM fetch + stack frames + SVC) ===\n";
-    Arm64Cu cpu;
+    Cpu cpu;
     install_default_svc(cpu);
 
     // 0x000: MOVZ X0, #10
@@ -227,9 +256,10 @@ void run_recursive_sum_demo() {
     std::cout << "\n";
 }
 
+template <typename Cpu>
 void run_mul_div_trace_demo() {
     std::cout << "=== Demo 2: Multi-cycle MUL/UDIV + BitManip trace ===\n";
-    Arm64Cu cpu;
+    Cpu cpu;
 
     // 0x00: MOVZ W1, #123
     // 0x04: MOVZ W2, #45
@@ -302,6 +332,7 @@ void print_execution_error(const CycleResult& cycle, std::uint64_t pc) {
     std::cerr << '\n';
 }
 
+template <typename Cpu>
 int run_binary_file(const std::string& path, bool trace, std::uint64_t max_cycles) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) {
@@ -327,7 +358,7 @@ int run_binary_file(const std::string& path, bool trace, std::uint64_t max_cycle
         return 1;
     }
 
-    Arm64Cu cpu;
+    Cpu cpu;
     install_default_svc(cpu);
     for (std::size_t i = 0; i < raw.size(); ++i) {
         cpu.ram().write8(i, raw[i]);
@@ -367,9 +398,8 @@ int run_binary_file(const std::string& path, bool trace, std::uint64_t max_cycle
     return 0;
 }
 
-} // namespace
-
-int main(int argc, char* argv[]) {
+template <typename Cpu>
+int run_cli(int argc, char* argv[]) {
     if (argc >= 2) {
         std::string bin_path = argv[1];
         bool trace = false;
@@ -382,11 +412,20 @@ int main(int argc, char* argv[]) {
                 max_cycles = std::strtoull(argv[++i], nullptr, 10);
             }
         }
-        return run_binary_file(bin_path, trace, max_cycles);
+        return run_binary_file<Cpu>(bin_path, trace, max_cycles);
     }
 
-    run_self_tests();
-    run_recursive_sum_demo();
-    run_mul_div_trace_demo();
+    run_self_tests<Cpu>();
+    run_recursive_sum_demo<Cpu>();
+    run_mul_div_trace_demo<Cpu>();
     return 0;
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    if (argc >= 2 && std::string(argv[1]) == "--perf") {
+        return run_cli<perf::Arm64Cu>(argc - 1, argv + 1);
+    }
+    return run_cli<Arm64Cu>(argc, argv);
 }

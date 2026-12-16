@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <functional>
+#include <type_traits>
 #include <utility>
 
 #include "ALU/alu.h"
@@ -11,6 +12,7 @@
 #include "common/common_types.h"
 #include "Memory/ram.h"
 #include "Register/D_flip_flop/flip_flop.h"
+#include "perf/integer_ops.h"
 
 namespace cu::arm64{
     using common::types::bits_t;
@@ -131,11 +133,12 @@ namespace cu::arm64{
         bits_t<32> instruction;
     };
 
-    class Arm64Cu{
+    template <bool Direct>
+    class BasicArm64Cu{
     public:
-        using SvcHandler = std::function<void(Arm64Cu&, std::uint16_t)>;
+        using SvcHandler = std::function<void(BasicArm64Cu&, std::uint16_t)>;
 
-        explicit Arm64Cu(std::size_t ram_bytes = Ram::default_size)
+        explicit BasicArm64Cu(std::size_t ram_bytes = Ram::default_size)
             : ram_(ram_bytes) {}
 
         inline bits_t<32> fetch() const {
@@ -156,23 +159,33 @@ namespace cu::arm64{
             //27번째 비트가 1이고 25번째가 1이고 26번째가 0이면 Data Processing(REG)
             //27번째 비트가 1이고 25번째가 1이고 26번째가 1이면 FP & SIMD
 
-            auto decoded0 = reserved_decode(command);
-            auto decoded1 = imm_decode(command);
-            auto decoded2 = branch_system_decode(command);
-            auto decoded3 = loads_and_store_decode(command);
-            auto decoded4 = data_processing_decode(command);
-            auto decoded5 = fp_simd_decode(command);
-
             std::uint8_t bit28 = command.get_bit(28);
             std::uint8_t bit27 = command.get_bit(27);
             std::uint8_t bit26 = command.get_bit(26);
             std::uint8_t bit25 = command.get_bit(25);
 
-            return mux_cu_result(
-                mux_cu_result(decoded0, mux_cu_result(decoded1, decoded2, bit26), bit28),
-                mux_cu_result(decoded3, mux_cu_result(decoded4, decoded5, bit26), bit25),
-                bit27
-            );
+            if constexpr (Direct) {
+                if (!bit27) {
+                    if (!bit28) return reserved_decode(command);
+                    return bit26 ? branch_system_decode(command) : imm_decode(command);
+                }
+                if (!bit25) return loads_and_store_decode(command);
+                return bit26 ? fp_simd_decode(command) : data_processing_decode(command);
+            } else {
+
+                auto decoded0 = reserved_decode(command);
+                auto decoded1 = imm_decode(command);
+                auto decoded2 = branch_system_decode(command);
+                auto decoded3 = loads_and_store_decode(command);
+                auto decoded4 = data_processing_decode(command);
+                auto decoded5 = fp_simd_decode(command);
+
+                return mux_cu_result(
+                    mux_cu_result(decoded0, mux_cu_result(decoded1, decoded2, bit26), bit28),
+                    mux_cu_result(decoded3, mux_cu_result(decoded4, decoded5, bit26), bit25),
+                    bit27
+                );
+            }
         }
 
         inline bool execute(const cu_result_t& decoded_command){
@@ -199,27 +212,23 @@ namespace cu::arm64{
                     return CycleStatus::success;
                 }
 
-                bits_t<64> pc_plus_4 = alu::algebra::adder<64>(pc_reg_.out(), bits_t<64>(4), bits_t<3>(0)).first;
+                const auto pc_plus_4 = add_address(pc_reg_.out(), 4);
                 if(sop == sys_op_msr_tpidr){
-                    tpidr_el0_reg_.tick(decoded_command.op1, 1, 0);
-                    tpidr_el0_reg_.tick(decoded_command.op1, 1, 1);
-                    pc_reg_.tick(pc_plus_4, 1, 0);
-                    pc_reg_.tick(pc_plus_4, 1, 1);
+                    commit_register(tpidr_el0_reg_, decoded_command.op1);
+                    commit_register(pc_reg_, pc_plus_4);
                     total_cycles_++;
                     return CycleStatus::success;
                 }
 
                 if(sop == sys_op_clrex){
                     clear_exclusive();
-                    pc_reg_.tick(pc_plus_4, 1, 0);
-                    pc_reg_.tick(pc_plus_4, 1, 1);
+                    commit_register(pc_reg_, pc_plus_4);
                     total_cycles_++;
                     return CycleStatus::success;
                 }
 
                 if(sop == sys_op_svc){
-                    pc_reg_.tick(pc_plus_4, 1, 0);
-                    pc_reg_.tick(pc_plus_4, 1, 1);
+                    commit_register(pc_reg_, pc_plus_4);
                     last_svc_imm_ = imm16;
                     total_cycles_++;
                     if(svc_handler_){
@@ -255,22 +264,7 @@ namespace cu::arm64{
             const std::uint8_t is_cas     = decoded_command.mem.ctrl.get_bit(mem_is_cas_offset);
             const std::uint8_t is_ordered = decoded_command.mem.ctrl.get_bit(mem_is_ordered_offset);
 
-            // 64비트 / 32비트 ALU 연산을 병렬 수행하고 sf로 선택 (메모리 주소 계산은 항상 64비트)
-            auto res64 = alu::alu_cal<64>(decoded_command.op1, decoded_command.op2, alu_op);
-            auto res32 = alu::alu_cal<32>(
-                bits_t<32>(decoded_command.op1.data),
-                bits_t<32>(decoded_command.op2.data),
-                alu_op
-            );
-
-            std::uint8_t alu_sf = sf | is_mem;
-            bits_t<64> alu_result;
-            for(std::size_t i = 0; i < 64; i++){
-                std::uint8_t b32 = (i < 32) ? res32.first.get_bit(i) : 0x00;
-                alu_result.set_bit(i, mux(b32, res64.first.get_bit(i), alu_sf));
-            }
-
-            bits_t<4> alu_nzcv = mux_bits<4>(res32.second, res64.second, sf);
+            const auto [alu_result, alu_nzcv] = execute_alu(decoded_command, alu_op, sf, is_mem);
 
             // 메모리 접근 처리 (Load / Store / Pair / Exclusive / CAS / Base Writeback)
             const bits_t<64>   mem_addr   = mux_bits<64>(alu_result, decoded_command.op1, post_index);
@@ -283,12 +277,16 @@ namespace cu::arm64{
                 }
             }
 
-            const bits_t<64> mem_addr2 = alu::algebra::adder<64>(mem_addr, bits_t<64>(elem_bytes), bits_t<3>(0)).first;
-
-            bits_t<64> raw_load1 = ram_.read(mem_addr.data, static_cast<std::uint8_t>(size_code.data));
-            bits_t<64> raw_load2 = ram_.read(mem_addr2.data, static_cast<std::uint8_t>(size_code.data));
-            bits_t<64> load_val1 = extend_loaded_value(raw_load1, size_code, sign_ext);
-            bits_t<64> load_val2 = extend_loaded_value(raw_load2, size_code, sign_ext);
+            const auto mem_addr2 = add_address(mem_addr, elem_bytes);
+            const auto size = static_cast<std::uint8_t>(size_code.data);
+            bits_t<64> raw_load1, load_val1, load_val2;
+            if (!Direct || (is_mem && (!is_store || is_cas))) {
+                raw_load1 = ram_.read(mem_addr.data, size);
+                load_val1 = extend_loaded_value(raw_load1, size_code, sign_ext);
+                if (!Direct || is_pair) {
+                    load_val2 = extend_loaded_value(ram_.read(mem_addr2.data, size), size_code, sign_ext);
+                }
+            }
 
             // Exclusive Store / CAS 판정
             std::uint8_t excl_store_ok = 0;
@@ -306,8 +304,8 @@ namespace cu::arm64{
             const std::uint8_t do_store = is_mem & ((is_store & ((!is_excl) | excl_store_ok)) | (is_cas & cas_match));
             const std::uint8_t do_load  = is_mem & ((!is_store) | is_cas);
 
-            ram_.write(mem_addr.data, decoded_command.mem.store_val, static_cast<std::uint8_t>(size_code.data), do_store);
-            ram_.write(mem_addr2.data, decoded_command.mem.store_val2, static_cast<std::uint8_t>(size_code.data), do_store & is_pair);
+            ram_.write(mem_addr.data, decoded_command.mem.store_val, size, do_store);
+            ram_.write(mem_addr2.data, decoded_command.mem.store_val2, size, do_store & is_pair);
 
             // Exclusive 모니터 갱신: LDXR/LDXP 설정, 비-exclusive Store가 감시 영역에 기록하면 해제
             if(is_mem && is_excl && !is_store){
@@ -327,7 +325,7 @@ namespace cu::arm64{
             write(wb_addr, alu_result, is_mem & writeback, 0x01);
 
             // 기본 다음 PC = PC + 4
-            bits_t<64> pc_plus_4 = alu::algebra::adder<64>(pc_reg_.out(), bits_t<64>(4), bits_t<3>(0)).first;
+            const auto pc_plus_4 = add_address(pc_reg_.out(), 4);
 
             // 일반 ALU 결과 / BL·BLR용 PC+4 / Load·CAS 결과 / STXR 상태(0=성공, 1=실패) 중 선택
             bits_t<64> non_mem_data  = mux_bits<64>(alu_result, pc_plus_4, pc_write);
@@ -346,13 +344,11 @@ namespace cu::arm64{
             // NZCV 플래그 기록 (CCMP/CCMN 조건 거짓 시 rd[3:0] 즉시값 NZCV 직접 기록)
             std::uint8_t direct_nzcv = (!reg_write) & set_flags & rd_is_sp;
             bits_t<4> next_nzcv = mux_bits<4>(alu_nzcv, bits_t<4>(rd.data), direct_nzcv);
-            nzcv_reg_.tick(next_nzcv, set_flags, 0);
-            nzcv_reg_.tick(next_nzcv, set_flags, 1);
+            commit_register(nzcv_reg_, next_nzcv, set_flags);
 
             // 실행에 성공했으므로 PC를 갱신한다.
             bits_t<64> next_pc = mux_bits<64>(pc_plus_4, alu_result, pc_write);
-            pc_reg_.tick(next_pc, 1, 0);
-            pc_reg_.tick(next_pc, 1, 1);
+            commit_register(pc_reg_, next_pc);
             total_cycles_++;
             return CycleStatus::success;
         }
@@ -450,9 +446,7 @@ namespace cu::arm64{
 
         inline bits_t<64> tpidr_el0() const { return tpidr_el0_reg_.out(); }
         inline void set_tpidr_el0(std::uint64_t val){
-            bits_t<64> v(val);
-            tpidr_el0_reg_.tick(v, 1, 0);
-            tpidr_el0_reg_.tick(v, 1, 1);
+            commit_register(tpidr_el0_reg_, bits_t<64>(val));
         }
 
         inline bool is_exclusive_active() const { return excl_valid_; }
@@ -493,53 +487,58 @@ namespace cu::arm64{
 
         inline bits_t<64> sp() const { return sp_reg_.out(); }
         inline void set_sp(std::uint64_t val){
-            bits_t<64> v(val);
-            sp_reg_.tick(v, 1, 0);
-            sp_reg_.tick(v, 1, 1);
+            commit_register(sp_reg_, bits_t<64>(val));
         }
 
         inline bits_t<64> pc() const { return pc_reg_.out(); }
         inline void set_pc(std::uint64_t val){
-            bits_t<64> v(val);
-            pc_reg_.tick(v, 1, 0);
-            pc_reg_.tick(v, 1, 1);
+            commit_register(pc_reg_, bits_t<64>(val));
             advance_pc_on_resume_ = false;
         }
 
         inline bits_t<4> nzcv() const { return nzcv_reg_.out(); }
         inline void set_nzcv(const bits_t<4>& flags){
-            nzcv_reg_.tick(flags, 1, 0);
-            nzcv_reg_.tick(flags, 1, 1);
+            commit_register(nzcv_reg_, flags);
         }
 
     private:
-        // CU 내부 멀티사이클 마이크로옵 상태 (숨겨진 마이크로아키텍처 임시 레지스터)
-        struct micro_op_state_t{
+        struct pending_instruction_t {
             std::uint8_t active = 0;
+            std::uint8_t sf = 0;
+            bits_t<5> rd;
+            cu_result_t decoded;
+        };
+
+        // CU 내부 멀티사이클 마이크로옵 상태 (숨겨진 마이크로아키텍처 임시 레지스터)
+        struct micro_op_state_t : pending_instruction_t {
             std::uint8_t kind = 0;          // 0=MUL_ACC, 1=MUL_HIGH, 2=DIV
             std::uint8_t phase = 0;         // 현재 마이크로옵 단계
-            std::uint8_t sf = 0;            // 0=32비트, 1=64비트
             std::uint8_t sub_or_signed = 0; // MSUB / SMULH / SDIV 여부
             std::uint8_t sign_a = 0;        // 부호 저장 (SMULH / SDIV)
             std::uint8_t sign_b = 0;
             std::uint8_t div_zero = 0;      // 0 나눗셈 플래그
             std::uint8_t carry_bit = 0;     // 단계 간 1비트 캐리/몫 비트 전달
-            bits_t<5>  rd;
             bits_t<7>  iter;                // 반복 카운터 (0..32 또는 0..64)
             bits_t<64> reg_a;               // 피승수 / 제수
             bits_t<64> reg_b;               // 승수 / 피제수
             bits_t<64> reg_acc;             // 누적기 / 상위곱 / 나머지
             bits_t<64> reg_q;               // 하위곱 / 몫
-            cu_result_t decoded;           // step()에서 완료한 명령의 디코딩 정보
         };
 
-        BitsRegister<64> generic_regs_[31];
-        BitsRegister<64> sp_reg_;
-        BitsRegister<64> pc_reg_;
-        BitsRegister<4> nzcv_reg_;
-        BitsRegister<64> tpidr_el0_reg_;
+        struct direct_op_state_t : pending_instruction_t {
+            bits_t<64> result;
+            std::size_t cycles_left = 0;
+        };
+
+        template <std::size_t Size>
+        using Register = std::conditional_t<Direct, perf::Register<Size>, BitsRegister<Size>>;
+        Register<64> generic_regs_[31];
+        Register<64> sp_reg_;
+        Register<64> pc_reg_;
+        Register<4> nzcv_reg_;
+        Register<64> tpidr_el0_reg_;
         Ram ram_;
-        micro_op_state_t uop_;
+        std::conditional_t<Direct, direct_op_state_t, micro_op_state_t> uop_;
         std::uint64_t total_cycles_ = 0;
         bool halted_ = false;
         bool halt_is_brk_ = false;
@@ -551,6 +550,24 @@ namespace cu::arm64{
         std::uint64_t excl_addr_ = 0;
         std::uint8_t excl_size_ = 0;
 
+        template <std::size_t Size>
+        static void commit_register(Register<Size>& reg, const bits_t<Size>& value, std::uint8_t load = 1) {
+            if constexpr (Direct) {
+                if (load & 1) reg.store(value);
+            } else {
+                reg.tick(value, load, 0);
+                reg.tick(value, load, 1);
+            }
+        }
+
+        static bits_t<64> add_address(bits_t<64> base, std::uint64_t offset) {
+            if constexpr (Direct) {
+                return base.data + offset;
+            } else {
+                return alu::algebra::adder<64>(base, bits_t<64>(offset), bits_t<3>(0)).first;
+            }
+        }
+
         inline CycleStatus fetch_instruction(bits_t<32>& command) const {
             const auto address = pc_reg_.out().data;
             if((address & 0x03) != 0) return CycleStatus::unaligned_pc;
@@ -559,30 +576,46 @@ namespace cu::arm64{
             return CycleStatus::success;
         }
 
+        static std::uint8_t mux(std::uint8_t a, std::uint8_t b, std::uint8_t sel) {
+            if constexpr (Direct) {
+                return sel ? b : a;
+            } else {
+                return common::functions::mux(a, b, sel);
+            }
+        }
+
         template <std::size_t SIZE>
         inline static bits_t<SIZE> mux_bits(const bits_t<SIZE>& a, const bits_t<SIZE>& b, std::uint8_t sel){
-            bits_t<SIZE> result;
-            for(std::size_t i = 0; i < SIZE; i++){
-                result.set_bit(i, mux(a.get_bit(i), b.get_bit(i), sel));
+            if constexpr (Direct) {
+                return (sel & 1) ? b : a;
+            } else {
+                bits_t<SIZE> result;
+                for(std::size_t i = 0; i < SIZE; i++){
+                    result.set_bit(i, mux(a.get_bit(i), b.get_bit(i), sel));
+                }
+                return result;
             }
-            return result;
         }
 
         inline static cu_result_t mux_cu_result(const cu_result_t& a, const cu_result_t& b, std::uint8_t sel){
-            cu_result_t result;
-            result.op1 = mux_bits<64>(a.op1, b.op1, sel);
-            result.op2 = mux_bits<64>(a.op2, b.op2, sel);
-            result.options = mux_bits<16>(a.options, b.options, sel);
-            result.mem.store_val  = mux_bits<64>(a.mem.store_val,  b.mem.store_val,  sel);
-            result.mem.store_val2 = mux_bits<64>(a.mem.store_val2, b.mem.store_val2, sel);
-            result.mem.rn   = mux_bits<5>(a.mem.rn,   b.mem.rn,   sel);
-            result.mem.rt2  = mux_bits<5>(a.mem.rt2,  b.mem.rt2,  sel);
-            result.mem.ctrl = mux_bits(a.mem.ctrl, b.mem.ctrl, sel);
-            result.mcycle.op3  = mux_bits<64>(a.mcycle.op3,  b.mcycle.op3,  sel);
-            result.mcycle.ctrl = mux_bits<4>(a.mcycle.ctrl, b.mcycle.ctrl, sel);
-            result.sys.imm16 = mux_bits<16>(a.sys.imm16, b.sys.imm16, sel);
-            result.sys.ctrl  = mux_bits<4>(a.sys.ctrl,  b.sys.ctrl,  sel);
-            return result;
+            if constexpr (Direct) {
+                return (sel & 1) ? b : a;
+            } else {
+                cu_result_t result;
+                result.op1 = mux_bits<64>(a.op1, b.op1, sel);
+                result.op2 = mux_bits<64>(a.op2, b.op2, sel);
+                result.options = mux_bits<16>(a.options, b.options, sel);
+                result.mem.store_val  = mux_bits<64>(a.mem.store_val,  b.mem.store_val,  sel);
+                result.mem.store_val2 = mux_bits<64>(a.mem.store_val2, b.mem.store_val2, sel);
+                result.mem.rn   = mux_bits<5>(a.mem.rn,   b.mem.rn,   sel);
+                result.mem.rt2  = mux_bits<5>(a.mem.rt2,  b.mem.rt2,  sel);
+                result.mem.ctrl = mux_bits(a.mem.ctrl, b.mem.ctrl, sel);
+                result.mcycle.op3  = mux_bits<64>(a.mcycle.op3,  b.mcycle.op3,  sel);
+                result.mcycle.ctrl = mux_bits<4>(a.mcycle.ctrl, b.mcycle.ctrl, sel);
+                result.sys.imm16 = mux_bits<16>(a.sys.imm16, b.sys.imm16, sel);
+                result.sys.ctrl  = mux_bits<4>(a.sys.ctrl,  b.sys.ctrl,  sel);
+                return result;
+            }
         }
 
         inline static bits_t<4> make_sys_ctrl(std::uint8_t is_sys, std::uint8_t sys_op){
@@ -596,10 +629,14 @@ namespace cu::arm64{
 
         template <std::size_t SIZE>
         inline static std::uint8_t bits_equal(const bits_t<SIZE>& a, std::uint64_t pattern){
-            bits_t<SIZE> diff(a.data ^ pattern);
-            std::uint8_t any = 0;
-            for(std::size_t i = 0; i < SIZE; i++) any |= diff.get_bit(i);
-            return !any;
+            if constexpr (Direct) {
+                return a.data == bits_t<SIZE>(pattern).data;
+            } else {
+                bits_t<SIZE> diff(a.data ^ pattern);
+                std::uint8_t any = 0;
+                for(std::size_t i = 0; i < SIZE; i++) any |= diff.get_bit(i);
+                return !any;
+            }
         }
 
         inline static bits_t<4> make_mcycle_ctrl(
@@ -616,6 +653,31 @@ namespace cu::arm64{
         }
 
         // 단일 ALU 호출 도우미 (마이크로옵 1사이클 = alu_cal 1회)
+        static bits_cal_result_t<64> execute_alu(
+            const cu_result_t& decoded, bits_t<5> op, std::uint8_t sf, std::uint8_t is_mem
+        ) {
+            const auto a = decoded.op1;
+            const auto b = decoded.op2;
+            const bits_t<32> a32(a.data), b32(b.data);
+            if constexpr (Direct) {
+                if (sf) return perf::calculate(a, b, op);
+                if (is_mem) {
+                    auto result = perf::calculate(a, b, op);
+                    if (decoded.options.get_bit(opt_set_flags_offset)) {
+                        result.second = perf::calculate(a32, b32, op).second;
+                    }
+                    return result;
+                }
+                const auto [result, flags] = perf::calculate(a32, b32, op);
+                return {result.data, flags};
+            } else {
+                // 메모리 주소 계산은 64비트이며 NZCV는 sf에 해당하는 연산에서 선택한다.
+                const auto [result64, flags64] = alu::alu_cal(a, b, op);
+                const auto [result32, flags32] = alu::alu_cal(a32, b32, op);
+                return {mux_bits<64>(result32.data, result64, sf | is_mem), mux_bits(flags32, flags64, sf)};
+            }
+        }
+
         inline static bits_cal_result_t<64> run_sized_alu(
             const bits_t<64>& a,
             const bits_t<64>& b,
@@ -633,22 +695,49 @@ namespace cu::arm64{
             bits_t<6> rd_addr((static_cast<std::uint64_t>(!uop_.sf) << 5) | uop_.rd.data);
             write(rd_addr, final_val, 0x01, 0x00);
 
-            bits_t<64> pc_plus_4 = alu::algebra::adder<64>(pc_reg_.out(), bits_t<64>(4), bits_t<3>(0)).first;
-            pc_reg_.tick(pc_plus_4, 1, 0);
-            pc_reg_.tick(pc_plus_4, 1, 1);
+            commit_register(pc_reg_, add_address(pc_reg_.out(), 4));
 
             uop_.active = 0;
         }
 
         inline void start_micro_op(const cu_result_t& decoded){
-            uop_ = micro_op_state_t{};
+            uop_ = {};
             uop_.decoded = decoded;
             uop_.active = 1;
-            uop_.kind = static_cast<std::uint8_t>((decoded.mcycle.ctrl.data >> mc_kind_offset) & 0x03);
-            uop_.sub_or_signed = decoded.mcycle.ctrl.get_bit(mc_sub_or_signed_offset);
             uop_.sf = decoded.options.get_bit(opt_sf_offset);
             uop_.rd = bits_t<5>(decoded.options.data >> opt_rd_offset);
-            uop_.iter = bits_t<7>(0);
+            const auto kind = static_cast<std::uint8_t>((decoded.mcycle.ctrl.data >> mc_kind_offset) & 0x03);
+            const auto sub_or_signed = decoded.mcycle.ctrl.get_bit(mc_sub_or_signed_offset);
+            if constexpr (Direct) {
+                const auto a = decoded.op1.data;
+                const auto b = decoded.op2.data;
+                const std::size_t width = uop_.sf ? 64 : 32;
+                // Dispatch already consumed one cycle. Commit the result at the same point as the gate model.
+                switch (kind) {
+                case mc_kind_mul_acc: {
+                    const auto product = a * b;
+                    const auto acc = decoded.mcycle.op3.data;
+                    uop_.result = sub_or_signed ? acc - product : acc + product;
+                    uop_.cycles_left = 3 * width;
+                    break;
+                }
+                case mc_kind_mul_high:
+                    uop_.result = perf::multiply_high(a, b, sub_or_signed);
+                    uop_.cycles_left = 3 * 64 + (sub_or_signed ? 2 : 0);
+                    break;
+                default:
+                    uop_.result = perf::divide(a, b, uop_.sf, sub_or_signed);
+                    uop_.cycles_left = 4 * width + (sub_or_signed ? 3 : 0);
+                    break;
+                }
+            } else {
+                start_gate_micro_op(decoded, kind, sub_or_signed);
+            }
+        }
+
+        void start_gate_micro_op(const cu_result_t& decoded, std::uint8_t kind, std::uint8_t sub_or_signed) {
+            uop_.kind = kind;
+            uop_.sub_or_signed = sub_or_signed;
 
             if(uop_.kind == mc_kind_mul_acc){
                 uop_.reg_a   = decoded.op1;
@@ -682,8 +771,17 @@ namespace cu::arm64{
             }
         }
 
-        // 매 클록 1회 호출: 기존 alu_cal을 정확히 1번만 사용해 곱셈/나눗셈 진행
         inline void execute_micro_op_cycle(){
+            if constexpr (Direct) {
+                ++total_cycles_;
+                if (--uop_.cycles_left == 0) finish_micro_op(uop_.result);
+            } else {
+                execute_gate_micro_op_cycle();
+            }
+        }
+
+        // 매 클록 1회 호출: 기존 alu_cal을 정확히 1번만 사용해 곱셈/나눗셈 진행
+        void execute_gate_micro_op_cycle(){
             const bits_t<5> alu_add(0b00000);
             const bits_t<5> alu_sub(0b00100);
             const bits_t<5> alu_lsl(0b01100);
@@ -823,29 +921,33 @@ namespace cu::arm64{
             const bits_t<2>& size_code,
             std::uint8_t sign_ext
         ){
-            std::uint8_t s1 = size_code.get_bit(1);
-            std::uint8_t s0 = size_code.get_bit(0);
+            if constexpr (Direct) {
+                return perf::extend(raw.data, std::size_t{8} << size_code.data, sign_ext);
+            } else {
+                std::uint8_t s1 = size_code.get_bit(1);
+                std::uint8_t s0 = size_code.get_bit(0);
 
-            bits_t<4> sign_bits;
-            sign_bits.set_bit(0, raw.get_bit(7));
-            sign_bits.set_bit(1, raw.get_bit(15));
-            sign_bits.set_bit(2, raw.get_bit(31));
-            sign_bits.set_bit(3, raw.get_bit(63));
-            std::uint8_t fill = mux(0x00, mux4(sign_bits, size_code), sign_ext);
+                bits_t<4> sign_bits;
+                sign_bits.set_bit(0, raw.get_bit(7));
+                sign_bits.set_bit(1, raw.get_bit(15));
+                sign_bits.set_bit(2, raw.get_bit(31));
+                sign_bits.set_bit(3, raw.get_bit(63));
+                std::uint8_t fill = mux(0x00, mux4(sign_bits, size_code), sign_ext);
 
-            bits_t<64> result;
-            for(std::size_t i = 0; i < 64; i++){
-                std::uint8_t keep = 0x01;
-                if(i >= 32){
-                    keep = s1 & s0;
-                } else if(i >= 16){
-                    keep = s1;
-                } else if(i >= 8){
-                    keep = s1 | s0;
+                bits_t<64> result;
+                for(std::size_t i = 0; i < 64; i++){
+                    std::uint8_t keep = 0x01;
+                    if(i >= 32){
+                        keep = s1 & s0;
+                    } else if(i >= 16){
+                        keep = s1;
+                    } else if(i >= 8){
+                        keep = s1 | s0;
+                    }
+                    result.set_bit(i, mux(fill, raw.get_bit(i), keep));
                 }
-                result.set_bit(i, mux(fill, raw.get_bit(i), keep));
+                return result;
             }
-            return result;
         }
 
         inline static bits_t<16> make_options(
@@ -880,36 +982,46 @@ namespace cu::arm64{
 
         template <std::size_t FROM_BITS>
         inline static bits_t<64> sign_extend(const bits_t<FROM_BITS>& val){
-            bits_t<64> result;
-            std::uint8_t sign = val.get_msb();
-            for(std::size_t i = 0; i < 64; i++){
-                result.set_bit(i, (i < FROM_BITS) ? val.get_bit(i) : sign);
+            if constexpr (Direct) {
+                return perf::extend(val.data, FROM_BITS, true);
+            } else {
+                bits_t<64> result;
+                std::uint8_t sign = val.get_msb();
+                for(std::size_t i = 0; i < 64; i++){
+                    result.set_bit(i, (i < FROM_BITS) ? val.get_bit(i) : sign);
+                }
+                return result;
             }
-            return result;
         }
 
         // bit 5: w (1 = 32비트 W 레지스터, 0 = 64비트 X 레지스터), bits 4..0: 레지스터 인덱스
         inline bits_t<64> read_reg_port(const bits_t<6>& address, std::uint8_t use_sp) const {
             std::uint8_t w = address.get_bit(5);
             bits_t<5> reg_idx(address.data);
-            bits_t<64> sp_val = sp_reg_.out();
-            bits_t<64> register_outputs[31];
-            for(std::size_t r = 0; r < 31; r++){
-                register_outputs[r] = generic_regs_[r].out();
-            }
-            bits_t<64> result;
-
-            for(std::size_t b = 0; b < 64; b++){
-                bits_t<32> col;
+            if constexpr (Direct) {
+                const auto value = reg_idx.data != 31 ? generic_regs_[reg_idx.data].out().data
+                    : (use_sp & 1) ? sp_reg_.out().data : 0;
+                return w ? static_cast<std::uint32_t>(value) : value;
+            } else {
+                bits_t<64> sp_val = sp_reg_.out();
+                bits_t<64> register_outputs[31];
                 for(std::size_t r = 0; r < 31; r++){
-                    col.set_bit(r, register_outputs[r].get_bit(b));
+                    register_outputs[r] = generic_regs_[r].out();
                 }
-                col.set_bit(31, mux(0x00, sp_val.get_bit(b), use_sp));
+                bits_t<64> result;
 
-                std::uint8_t bit_val = mux32(col, reg_idx);
-                result.set_bit(b, (b >= 32) ? mux(bit_val, 0x00, w) : bit_val);
+                for(std::size_t b = 0; b < 64; b++){
+                    bits_t<32> col;
+                    for(std::size_t r = 0; r < 31; r++){
+                        col.set_bit(r, register_outputs[r].get_bit(b));
+                    }
+                    col.set_bit(31, mux(0x00, sp_val.get_bit(b), use_sp));
+
+                    std::uint8_t bit_val = mux32(col, reg_idx);
+                    result.set_bit(b, (b >= 32) ? mux(bit_val, 0x00, w) : bit_val);
+                }
+                return result;
             }
-            return result;
         }
 
         inline bits_t<64> read1(const bits_t<6>& address, std::uint8_t use_sp = 0x00) const {
@@ -923,23 +1035,29 @@ namespace cu::arm64{
         inline void write(const bits_t<6>& address, const bits_t<64>& data, std::uint8_t load, std::uint8_t use_sp = 0x00){
             std::uint8_t w = address.get_bit(5);
             bits_t<5> reg_idx(address.data);
+            if constexpr (Direct) {
+                if (!(load & 1)) return;
+                const bits_t<64> value(w ? static_cast<std::uint32_t>(data.data) : data.data);
+                if (reg_idx.data != 31) generic_regs_[reg_idx.data].store(value);
+                else if (use_sp & 1) sp_reg_.store(value);
+                return;
+            } else {
 
-            bits_t<64> write_data;
-            for(std::size_t i = 0; i < 64; i++){
-                std::uint8_t bit = data.get_bit(i);
-                write_data.set_bit(i, (i >= 32) ? mux(bit, 0x00, w) : bit);
+                bits_t<64> write_data;
+                for(std::size_t i = 0; i < 64; i++){
+                    std::uint8_t bit = data.get_bit(i);
+                    write_data.set_bit(i, (i >= 32) ? mux(bit, 0x00, w) : bit);
+                }
+
+                bits_t<32> enables = dmux32(load & 0x01, reg_idx);
+                for(std::size_t r = 0; r < 31; r++){
+                    std::uint8_t en = enables.get_bit(r);
+                    commit_register(generic_regs_[r], write_data, en);
+                }
+
+                std::uint8_t sp_en = enables.get_bit(31) & (use_sp & 0x01);
+                commit_register(sp_reg_, write_data, sp_en);
             }
-
-            bits_t<32> enables = dmux32(load & 0x01, reg_idx);
-            for(std::size_t r = 0; r < 31; r++){
-                std::uint8_t en = enables.get_bit(r);
-                generic_regs_[r].tick(write_data, en, 0);
-                generic_regs_[r].tick(write_data, en, 1);
-            }
-
-            std::uint8_t sp_en = enables.get_bit(31) & (use_sp & 0x01);
-            sp_reg_.tick(write_data, sp_en, 0);
-            sp_reg_.tick(write_data, sp_en, 1);
         }
 
         // ARM64 2비트 shift_type (00=LSL, 01=LSR, 10=ASR, 11=ROR) -> barrel_shifter 3비트 flags (left, sign, rotation)
@@ -960,15 +1078,20 @@ namespace cu::arm64{
             std::uint8_t sf
         ){
             bits_t<3> flags = arm_shift_to_flags(shift_type);
-            auto sh64 = alu::shift::logical_shift<64>(val, bits_t<64>(amount.data), flags).first;
-            auto sh32 = alu::shift::logical_shift<32>(bits_t<32>(val.data), bits_t<32>(amount.data), flags).first;
+            if constexpr (Direct) {
+                if (sf) return perf::shift(val, amount.data, flags);
+                return perf::shift(bits_t<32>(val.data), amount.data, flags).data;
+            } else {
+                auto sh64 = alu::shift::logical_shift<64>(val, bits_t<64>(amount.data), flags).first;
+                auto sh32 = alu::shift::logical_shift<32>(bits_t<32>(val.data), bits_t<32>(amount.data), flags).first;
 
-            bits_t<64> result;
-            for(std::size_t i = 0; i < 64; i++){
-                std::uint8_t b32 = (i < 32) ? sh32.get_bit(i) : 0x00;
-                result.set_bit(i, mux(b32, sh64.get_bit(i), sf));
+                bits_t<64> result;
+                for(std::size_t i = 0; i < 64; i++){
+                    std::uint8_t b32 = (i < 32) ? sh32.get_bit(i) : 0x00;
+                    result.set_bit(i, mux(b32, sh64.get_bit(i), sf));
+                }
+                return result;
             }
-            return result;
         }
 
         // Add/subtract (extended register)용 확장 + 좌시프트
@@ -979,31 +1102,37 @@ namespace cu::arm64{
             std::uint8_t sf
         ){
             std::uint8_t is_signed = option.get_bit(2);
-            std::uint8_t opt1 = option.get_bit(1);
-            std::uint8_t opt0 = option.get_bit(0);
-            bits_t<2> opt_lo(option.data);
+            if constexpr (Direct) {
+                const auto width = std::size_t{8} << (option.data & 3);
+                const auto result = perf::extend(val.data, width, is_signed) << imm3.data;
+                return sf ? result : static_cast<std::uint32_t>(result);
+            } else {
+                std::uint8_t opt1 = option.get_bit(1);
+                std::uint8_t opt0 = option.get_bit(0);
+                bits_t<2> opt_lo(option.data);
 
-            bits_t<4> sign_candidates;
-            sign_candidates.set_bit(0, val.get_bit(7));
-            sign_candidates.set_bit(1, val.get_bit(15));
-            sign_candidates.set_bit(2, val.get_bit(31));
-            sign_candidates.set_bit(3, val.get_bit(63));
-            std::uint8_t fill = mux(0x00, mux4(sign_candidates, opt_lo), is_signed);
+                bits_t<4> sign_candidates;
+                sign_candidates.set_bit(0, val.get_bit(7));
+                sign_candidates.set_bit(1, val.get_bit(15));
+                sign_candidates.set_bit(2, val.get_bit(31));
+                sign_candidates.set_bit(3, val.get_bit(63));
+                std::uint8_t fill = mux(0x00, mux4(sign_candidates, opt_lo), is_signed);
 
-            bits_t<64> extended;
-            for(std::size_t i = 0; i < 64; i++){
-                std::uint8_t keep = 0x01;
-                if(i >= 32){
-                    keep = opt1 & opt0;
-                } else if(i >= 16){
-                    keep = opt1;
-                } else if(i >= 8){
-                    keep = opt1 | opt0;
+                bits_t<64> extended;
+                for(std::size_t i = 0; i < 64; i++){
+                    std::uint8_t keep = 0x01;
+                    if(i >= 32){
+                        keep = opt1 & opt0;
+                    } else if(i >= 16){
+                        keep = opt1;
+                    } else if(i >= 8){
+                        keep = opt1 | opt0;
+                    }
+                    extended.set_bit(i, mux(fill, val.get_bit(i), keep));
                 }
-                extended.set_bit(i, mux(fill, val.get_bit(i), keep));
-            }
 
-            return shift_operand(extended, bits_t<2>(0b00), bits_t<6>(imm3.data), sf);
+                return shift_operand(extended, bits_t<2>(0b00), bits_t<6>(imm3.data), sf);
+            }
         }
 
         template <std::size_t ESIZE>
@@ -1043,50 +1172,54 @@ namespace cu::arm64{
             const bits_t<6>& immr,
             const bits_t<6>& imms
         ){
-            std::uint8_t n5 = !imms.get_bit(5);
-            std::uint8_t n4 = !imms.get_bit(4);
-            std::uint8_t n3 = !imms.get_bit(3);
-            std::uint8_t n2 = !imms.get_bit(2);
-            std::uint8_t n1 = !imms.get_bit(1);
+            if constexpr (Direct) {
+                return perf::decode_bitmask(sf, n, immr.data, imms.data);
+            } else {
+                std::uint8_t n5 = !imms.get_bit(5);
+                std::uint8_t n4 = !imms.get_bit(4);
+                std::uint8_t n3 = !imms.get_bit(3);
+                std::uint8_t n2 = !imms.get_bit(2);
+                std::uint8_t n1 = !imms.get_bit(1);
 
-            std::uint8_t is_len6 = n;
-            std::uint8_t is_len5 = (!n) & n5;
-            std::uint8_t is_len4 = (!n) & (!n5) & n4;
-            std::uint8_t is_len3 = (!n) & (!n5) & (!n4) & n3;
-            std::uint8_t is_len2 = (!n) & (!n5) & (!n4) & (!n3) & n2;
-            std::uint8_t is_len1 = (!n) & (!n5) & (!n4) & (!n3) & (!n2) & n1;
+                std::uint8_t is_len6 = n;
+                std::uint8_t is_len5 = (!n) & n5;
+                std::uint8_t is_len4 = (!n) & (!n5) & n4;
+                std::uint8_t is_len3 = (!n) & (!n5) & (!n4) & n3;
+                std::uint8_t is_len2 = (!n) & (!n5) & (!n4) & (!n3) & n2;
+                std::uint8_t is_len1 = (!n) & (!n5) & (!n4) & (!n3) & (!n2) & n1;
 
-            auto e64 = build_bitmask_elem<64>(immr, imms);
-            auto e32 = build_bitmask_elem<32>(immr, imms);
-            auto e16 = build_bitmask_elem<16>(immr, imms);
-            auto e8  = build_bitmask_elem<8>(immr, imms);
-            auto e4  = build_bitmask_elem<4>(immr, imms);
-            auto e2  = build_bitmask_elem<2>(immr, imms);
+                auto e64 = build_bitmask_elem<64>(immr, imms);
+                auto e32 = build_bitmask_elem<32>(immr, imms);
+                auto e16 = build_bitmask_elem<16>(immr, imms);
+                auto e8  = build_bitmask_elem<8>(immr, imms);
+                auto e4  = build_bitmask_elem<4>(immr, imms);
+                auto e2  = build_bitmask_elem<2>(immr, imms);
 
-            bits_t<64> val;
-            val = mux_bits<64>(val, e2.first,  is_len1);
-            val = mux_bits<64>(val, e4.first,  is_len2);
-            val = mux_bits<64>(val, e8.first,  is_len3);
-            val = mux_bits<64>(val, e16.first, is_len4);
-            val = mux_bits<64>(val, e32.first, is_len5);
-            val = mux_bits<64>(val, e64.first, is_len6);
+                bits_t<64> val;
+                val = mux_bits<64>(val, e2.first,  is_len1);
+                val = mux_bits<64>(val, e4.first,  is_len2);
+                val = mux_bits<64>(val, e8.first,  is_len3);
+                val = mux_bits<64>(val, e16.first, is_len4);
+                val = mux_bits<64>(val, e32.first, is_len5);
+                val = mux_bits<64>(val, e64.first, is_len6);
 
-            std::uint8_t valid_s = 0;
-            valid_s = mux(valid_s, e2.second,  is_len1);
-            valid_s = mux(valid_s, e4.second,  is_len2);
-            valid_s = mux(valid_s, e8.second,  is_len3);
-            valid_s = mux(valid_s, e16.second, is_len4);
-            valid_s = mux(valid_s, e32.second, is_len5);
-            valid_s = mux(valid_s, e64.second, is_len6);
+                std::uint8_t valid_s = 0;
+                valid_s = mux(valid_s, e2.second,  is_len1);
+                valid_s = mux(valid_s, e4.second,  is_len2);
+                valid_s = mux(valid_s, e8.second,  is_len3);
+                valid_s = mux(valid_s, e16.second, is_len4);
+                valid_s = mux(valid_s, e32.second, is_len5);
+                valid_s = mux(valid_s, e64.second, is_len6);
 
-            // 32비트 모드(sf=0)에서는 상위 32비트 마스킹 및 N=1 금지
-            for(std::size_t i = 32; i < 64; i++){
-                val.set_bit(i, mux(0x00, val.get_bit(i), sf));
+                // 32비트 모드(sf=0)에서는 상위 32비트 마스킹 및 N=1 금지
+                for(std::size_t i = 32; i < 64; i++){
+                    val.set_bit(i, mux(0x00, val.get_bit(i), sf));
+                }
+
+                std::uint8_t has_len = is_len1 | is_len2 | is_len3 | is_len4 | is_len5 | is_len6;
+                std::uint8_t valid = has_len & valid_s & (!(n & (!sf)));
+                return {val, valid};
             }
-
-            std::uint8_t has_len = is_len1 | is_len2 | is_len3 | is_len4 | is_len5 | is_len6;
-            std::uint8_t valid = has_len & valid_s & (!(n & (!sf)));
-            return {val, valid};
         }
 
         // ARM64 4비트 조건 코드(cond) 평가
@@ -1108,7 +1241,7 @@ namespace cu::arm64{
             cond_table.set_bit(7, 0x01);                     // AL / NV
 
             bits_t<3> upper(cond.data >> 1);
-            std::uint8_t base = mux8(cond_table, upper);
+            std::uint8_t base = Direct ? cond_table.get_bit(upper.data) : mux8(cond_table, upper);
             std::uint8_t is_al_nv = upper.get_bit(2) & upper.get_bit(1) & upper.get_bit(0);
             return base ^ (cond.get_bit(0) & (!is_al_nv));
         }
@@ -1129,7 +1262,7 @@ namespace cu::arm64{
             // 1) B / BL (bits[30:26] == 00101)
             std::uint8_t is_b_bl = (!b30) & (!b29);
             cu_result_t res_b_bl;
-            {
+            if (!Direct || is_b_bl) {
                 bits_t<28> off28(command.data << 2); // imm26 << 2
                 res_b_bl.op1 = pc_val;
                 res_b_bl.op2 = sign_extend<28>(off28);
@@ -1139,7 +1272,7 @@ namespace cu::arm64{
             // 2) B.cond (bits[31:24] == 01010100, bit4 == 0)
             std::uint8_t is_b_cond = (!b31) & b30 & (!b29) & (!b25) & (!b24) & (!command.get_bit(4));
             cu_result_t res_b_cond;
-            {
+            if (!Direct || is_b_cond) {
                 bits_t<21> off21(((command.data >> 5) & 0x7FFFFULL) << 2); // imm19 << 2
                 std::uint8_t take = eval_cond(bits_t<4>(command.data));
                 res_b_cond.op1 = pc_val;
@@ -1150,7 +1283,7 @@ namespace cu::arm64{
             // 3) CBZ / CBNZ (bits[30:25] == 011010)
             std::uint8_t is_cbz = (!b30) & b29 & (!b25);
             cu_result_t res_cbz;
-            {
+            if (!Direct || is_cbz) {
                 bits_t<6> rt_addr((static_cast<std::uint64_t>(!b31) << 5) | (command.data & 0x1FULL));
                 bits_t<64> rt_val = read1(rt_addr, 0x00);
                 std::uint8_t any_bit = 0;
@@ -1167,11 +1300,11 @@ namespace cu::arm64{
             // 4) TBZ / TBNZ (bits[30:25] == 011011)
             std::uint8_t is_tbz = (!b30) & b29 & b25;
             cu_result_t res_tbz;
-            {
+            if (!Direct || is_tbz) {
                 bits_t<6> rt_addr(command.data & 0x1FULL);
                 bits_t<64> rt_val = read1(rt_addr, 0x00);
                 bits_t<6> bit_pos((static_cast<std::uint64_t>(b31) << 5) | ((command.data >> 19) & 0x1FULL));
-                std::uint8_t bit_val = mux64(rt_val, bit_pos);
+                std::uint8_t bit_val = Direct ? rt_val.get_bit(bit_pos.data) : mux64(rt_val, bit_pos);
                 std::uint8_t take = (!bit_val) ^ b24; // b24=0: TBZ, b24=1: TBNZ
                 bits_t<16> off16(((command.data >> 5) & 0x3FFFULL) << 2); // imm14 << 2
                 res_tbz.op1 = pc_val;
@@ -1201,7 +1334,7 @@ namespace cu::arm64{
             std::uint8_t is_ret_op = (!br_opc.get_bit(3)) & (!br_opc.get_bit(2)) & br_opc.get_bit(1)    & (!br_opc.get_bit(0)); // 0010
             std::uint8_t is_br_reg = b31 & b30 & (!b29) & b25 & mid_match & low_zero & (is_br_op | is_blr_op | is_ret_op);
             cu_result_t res_br_reg;
-            {
+            if (!Direct || is_br_reg) {
                 bits_t<6> rn_addr((command.data >> 5) & 0x1FULL);
                 res_br_reg.op1 = read1(rn_addr, 0x00);
                 res_br_reg.op2 = bits_t<64>(0);
@@ -1217,7 +1350,7 @@ namespace cu::arm64{
             std::uint8_t is_hlt = is_exc_group & bits_equal<3>(exc_opc, 0b010) & bits_equal<5>(exc_low, 0b00000);
             std::uint8_t is_exc = is_svc | is_brk | is_hlt;
             cu_result_t res_exc;
-            {
+            if (!Direct || is_exc) {
                 bits_t<3> sop(sys_op_hlt);
                 sop = mux_bits<3>(sop, bits_t<3>(sys_op_brk), is_brk);
                 sop = mux_bits<3>(sop, bits_t<3>(sys_op_svc), is_svc);
@@ -1259,7 +1392,7 @@ namespace cu::arm64{
             std::uint8_t is_msr_tpidr = is_sysreg & (!is_mrs_l) & is_reg_tpidr;
 
             cu_result_t res_mrs;
-            {
+            if (!Direct || is_mrs) {
                 bits_t<64> nzcv_shifted(nzcv_reg_.out().data << 28);
                 bits_t<64> val = nzcv_shifted;
                 val = mux_bits<64>(val, tpidr_el0_reg_.out(), is_reg_tpidr);
@@ -1270,7 +1403,7 @@ namespace cu::arm64{
             }
 
             cu_result_t res_msr_nzcv;
-            {
+            if (!Direct || is_msr_nzcv) {
                 bits_t<64> rt_val = read1(bits_t<6>(command.data & 0x1FULL), 0x00);
                 bits_t<5> nzcv_imm((rt_val.data >> 28) & 0xFULL);
                 // 기존 execute()의 direct_nzcv 경로(!reg_write & set_flags & rd_is_sp)를 그대로 재사용
@@ -1278,7 +1411,7 @@ namespace cu::arm64{
             }
 
             cu_result_t res_msr_tpidr;
-            {
+            if (!Direct || is_msr_tpidr) {
                 res_msr_tpidr.op1 = read1(bits_t<6>(command.data & 0x1FULL), 0x00);
                 res_msr_tpidr.options = make_options(alu_add, zr_reg, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00);
                 res_msr_tpidr.sys.ctrl = make_sys_ctrl(0x01, sys_op_msr_tpidr);
@@ -1316,7 +1449,7 @@ namespace cu::arm64{
             // 1) PC-rel addressing: ADR / ADRP (bits[25:24] == 00)
             std::uint8_t is_pcrel = (!b25) & (!b24);
             cu_result_t res_pcrel;
-            {
+            if (!Direct || is_pcrel) {
                 std::uint8_t is_adrp = sf;
                 std::uint64_t immlo = (command.data >> 29) & 0x3ULL;
                 std::uint64_t immhi = (command.data >> 5) & 0x7FFFFULL;
@@ -1335,7 +1468,7 @@ namespace cu::arm64{
             // 2) Add/subtract (immediate): ADD / ADDS / SUB / SUBS (bits[25:23] == 010)
             std::uint8_t is_addsub_imm = (!b25) & b24 & (!b23);
             cu_result_t res_addsub_imm;
-            {
+            if (!Direct || is_addsub_imm) {
                 std::uint8_t sh = command.get_bit(22);
                 bits_t<12> imm12(command.data >> 10);
                 bits_t<64> imm_lo(imm12.data);
@@ -1352,7 +1485,7 @@ namespace cu::arm64{
             // 3) Logical (immediate): AND / ORR / EOR / ANDS (bits[25:23] == 100)
             std::uint8_t is_logic_imm = b25 & (!b24) & (!b23);
             cu_result_t res_logic_imm;
-            {
+            if (!Direct || is_logic_imm) {
                 std::uint8_t n_bit = command.get_bit(22);
                 bits_t<6> immr(command.data >> 16);
                 bits_t<6> imms(command.data >> 10);
@@ -1373,7 +1506,7 @@ namespace cu::arm64{
             // 4) Move wide (immediate): MOVN / MOVZ / MOVK (bits[25:23] == 101)
             std::uint8_t is_movwide = b25 & (!b24) & b23;
             cu_result_t res_movwide;
-            {
+            if (!Direct || is_movwide) {
                 // opc = (op0, s): 00=MOVN, 01=unallocated, 10=MOVZ, 11=MOVK
                 std::uint8_t is_movn = (!op0) & (!s);
                 std::uint8_t is_movk = op0 & s;
@@ -1402,8 +1535,12 @@ namespace cu::arm64{
                 bits_t<64> lane_mask = mux_bits<64>(lane_lo, lane_hi, hw.get_bit(1));
 
                 bits_t<64> movk_base;
-                for(std::size_t i = 0; i < 64; i++){
-                    movk_base.set_bit(i, mux(cur_rd.get_bit(i), 0x00, lane_mask.get_bit(i)));
+                if constexpr (Direct) {
+                    movk_base = cur_rd.data & ~lane_mask.data;
+                } else {
+                    for(std::size_t i = 0; i < 64; i++){
+                        movk_base.set_bit(i, mux(cur_rd.get_bit(i), 0x00, lane_mask.get_bit(i)));
+                    }
                 }
 
                 // MOVN: ORN (0 | ~op2), MOVZ: ORR (0 | op2), MOVK: ORR (movk_base | op2)
@@ -1421,7 +1558,7 @@ namespace cu::arm64{
             //    LSL/LSR/ASR #imm, SXTB/H/W, UXTB/H, BFI/BFXIL/SBFX/UBFX 포함
             std::uint8_t is_bitfield = b25 & b24 & (!b23);
             cu_result_t res_bitfield;
-            {
+            if (!Direct || is_bitfield) {
                 std::uint8_t n_bit = command.get_bit(22);
                 bits_t<6> immr(command.data >> 16);
                 bits_t<6> imms(command.data >> 10);
@@ -1439,9 +1576,14 @@ namespace cu::arm64{
                 s_eff.set_bit(5, mux(0x00, imms.get_bit(5), sf));
 
                 // diff = (imms - immr) mod datasize
-                bits_t<6> diff64 = alu::algebra::adder<6>(s_eff, r_eff, bits_t<3>(0b100)).first;
-                bits_t<5> diff32 = alu::algebra::adder<5>(bits_t<5>(s_eff.data), bits_t<5>(r_eff.data), bits_t<3>(0b100)).first;
-                bits_t<6> diff = mux_bits<6>(bits_t<6>(diff32.data), diff64, sf);
+                bits_t<6> diff;
+                if constexpr (Direct) {
+                    diff = (s_eff.data - r_eff.data) & (sf ? 63 : 31);
+                } else {
+                    bits_t<6> diff64 = alu::algebra::adder<6>(s_eff, r_eff, bits_t<3>(0b100)).first;
+                    bits_t<5> diff32 = alu::algebra::adder<5>(bits_t<5>(s_eff.data), bits_t<5>(r_eff.data), bits_t<3>(0b100)).first;
+                    diff = mux_bits<6>(bits_t<6>(diff32.data), diff64, sf);
+                }
 
                 bits_t<64> welem((~std::uint64_t{0}) >> (63 - s_eff.data));
                 bits_t<64> wmask = shift_operand(welem, bits_t<2>(0b11), r_eff, sf);
@@ -1451,13 +1593,19 @@ namespace cu::arm64{
                 bits_t<64> cur_rd = read2(rd_addr, 0x00);
                 bits_t<64> dst = mux_bits<64>(cur_rd, bits_t<64>(0), inzero);
                 bits_t<64> src_rot = shift_operand(src, bits_t<2>(0b11), r_eff, sf);
-                std::uint8_t sign_bit = mux64(src, s_eff);
+                std::uint8_t sign_bit = Direct ? src.get_bit(s_eff.data) : mux64(src, s_eff);
 
                 bits_t<64> bf_res;
-                for(std::size_t i = 0; i < 64; i++){
-                    std::uint8_t bot = mux(dst.get_bit(i), src_rot.get_bit(i), wmask.get_bit(i));
-                    std::uint8_t top = mux(dst.get_bit(i), sign_bit, extend);
-                    bf_res.set_bit(i, mux(top, bot, tmask.get_bit(i)));
+                if constexpr (Direct) {
+                    const auto bot = (dst.data & ~wmask.data) | (src_rot.data & wmask.data);
+                    const auto top = extend ? std::uint64_t{0} - sign_bit : dst.data;
+                    bf_res = (top & ~tmask.data) | (bot & tmask.data);
+                } else {
+                    for(std::size_t i = 0; i < 64; i++){
+                        std::uint8_t bot = mux(dst.get_bit(i), src_rot.get_bit(i), wmask.get_bit(i));
+                        std::uint8_t top = mux(dst.get_bit(i), sign_bit, extend);
+                        bf_res.set_bit(i, mux(top, bot, tmask.get_bit(i)));
+                    }
                 }
 
                 res_bitfield.op1 = bf_res;
@@ -1468,7 +1616,7 @@ namespace cu::arm64{
             // 6) Extract: EXTR (bits[25:23] == 111) — ROR #imm 별칭 포함
             std::uint8_t is_extr = b25 & b24 & b23;
             cu_result_t res_extr;
-            {
+            if (!Direct || is_extr) {
                 std::uint8_t n_bit = command.get_bit(22);
                 std::uint8_t o0 = command.get_bit(21);
                 bits_t<5> rm(command.data >> 16);
@@ -1488,8 +1636,12 @@ namespace cu::arm64{
                 bits_t<64> lo_mask = shift_operand(bits_t<64>(~std::uint64_t{0}), bits_t<2>(0b01), lsb, sf);
 
                 bits_t<64> extr_res;
-                for(std::size_t i = 0; i < 64; i++){
-                    extr_res.set_bit(i, mux(rn_rot.get_bit(i), rm_rot.get_bit(i), lo_mask.get_bit(i)));
+                if constexpr (Direct) {
+                    extr_res = (rn_rot.data & ~lo_mask.data) | (rm_rot.data & lo_mask.data);
+                } else {
+                    for(std::size_t i = 0; i < 64; i++){
+                        extr_res.set_bit(i, mux(rn_rot.get_bit(i), rm_rot.get_bit(i), lo_mask.get_bit(i)));
+                    }
                 }
 
                 res_extr.op1 = extr_res;
@@ -1544,7 +1696,7 @@ namespace cu::arm64{
             // 1) Load/Store Register (Unsigned Immediate): bits[29:24] == 111001
             std::uint8_t is_uimm = b29 & b28 & (!b26) & b24;
             cu_result_t res_uimm;
-            {
+            if (!Direct || is_uimm) {
                 bits_t<12> imm12(command.data >> 10);
                 bits_t<64> offset = shift_operand(bits_t<64>(imm12.data), bits_t<2>(0b00), bits_t<6>(size_2b.data), 0x01);
 
@@ -1562,7 +1714,7 @@ namespace cu::arm64{
             std::uint8_t idx0 = command.get_bit(10);
             std::uint8_t is_unscaled_idx = b29 & b28 & (!b26) & (!b24) & (!b21) & (!(idx1 & (!idx0)));
             cu_result_t res_unscaled_idx;
-            {
+            if (!Direct || is_unscaled_idx) {
                 std::uint8_t wb   = idx0;               // 01(post) 또는 11(pre)
                 std::uint8_t post = (!idx1) & idx0;     // 01(post)
                 std::uint8_t inv  = ls_invalid | (ls_is_prfm & wb); // PRFM은 pre/post-index 미지원
@@ -1580,7 +1732,7 @@ namespace cu::arm64{
             //    bits[29:24] == 111000, bit21 == 1, bits[11:10] == 10
             std::uint8_t is_reg_off = b29 & b28 & (!b26) & (!b24) & b21 & idx1 & (!idx0);
             cu_result_t res_reg_off;
-            {
+            if (!Direct || is_reg_off) {
                 bits_t<5> rm(command.data >> 16);
                 bits_t<3> ext_opt(command.data >> 13);
                 std::uint8_t scale_s = command.get_bit(12);
@@ -1602,7 +1754,7 @@ namespace cu::arm64{
             // 4) Load Register (Literal, PC-relative): bits[29:24] == 011000
             std::uint8_t is_literal = (!b29) & b28 & (!b26) & (!b24);
             cu_result_t res_literal;
-            {
+            if (!Direct || is_literal) {
                 // opc = bits[31:30]: 00=LDR Wt(4B), 01=LDR Xt(8B), 10=LDRSW Xt(4B sext), 11=PRFM(NOP)
                 std::uint8_t lit_prfm = s1 & s0;
                 std::uint8_t lit_sf   = s1 ^ s0;        // 01(64b) 또는 10(LDRSW 64b)
@@ -1621,7 +1773,7 @@ namespace cu::arm64{
             // 5) Load/Store Register Pair (LDP / STP / LDPSW / LDNP / STNP): bits[29:26] == 1010
             std::uint8_t is_pair_op = b29 & (!b28) & (!b26);
             cu_result_t res_pair;
-            {
+            if (!Direct || is_pair_op) {
                 // opc=bits[31:30]: 00=32b, 01=LDPSW(L=1만 유효), 10=64b, 11=invalid
                 // type=bits[24:23]: 00=NP, 01=post-idx, 10=signed-off, 11=pre-idx
                 std::uint8_t is_load_p = b22;
@@ -1660,7 +1812,7 @@ namespace cu::arm64{
             //    bits[29:24] == 001000 (b29=0, b28=0, b26=0, b24=0)
             std::uint8_t is_excl_group = (!b29) & (!b28) & (!b26) & (!b24);
             cu_result_t res_excl;
-            {
+            if (!Direct || is_excl_group) {
                 std::uint8_t ex_o2 = b23;
                 std::uint8_t is_l  = b22;
                 std::uint8_t ex_o1 = b21;
@@ -1743,7 +1895,7 @@ namespace cu::arm64{
             //    op1 == 0, op2[3] == 0
             std::uint8_t is_logical = (!op1) & (!op2.get_bit(3));
             cu_result_t res_logical;
-            {
+            if (!Direct || is_logical) {
                 std::uint8_t n_inv = op2.get_bit(0); // bit 21
                 std::uint8_t set_flags = op0 & s;
                 std::uint8_t invalid = (!sf) & shift_value.get_bit(5);
@@ -1763,7 +1915,7 @@ namespace cu::arm64{
             //    op1 == 0, op2[3] == 1, op2[0] == 0
             std::uint8_t is_addsub_shift = (!op1) & op2.get_bit(3) & (!op2.get_bit(0));
             cu_result_t res_addsub_shift;
-            {
+            if (!Direct || is_addsub_shift) {
                 std::uint8_t invalid = (shift_type.get_bit(1) & shift_type.get_bit(0)) | ((!sf) & shift_value.get_bit(5));
                 bits_t<5> alu_op;
                 alu_op.set_bit(2, op0); // 0=ADD, 1=SUB
@@ -1777,7 +1929,7 @@ namespace cu::arm64{
             //    op1 == 0, op2 == 1001
             std::uint8_t is_addsub_ext = (!op1) & op2.get_bit(3) & (!op2.get_bit(2)) & (!op2.get_bit(1)) & op2.get_bit(0);
             cu_result_t res_addsub_ext;
-            {
+            if (!Direct || is_addsub_ext) {
                 bits_t<3> ext_opt(command.data >> 13);
                 bits_t<3> imm3(command.data >> 10);
                 std::uint8_t invalid = imm3.get_bit(2) & (imm3.get_bit(1) | imm3.get_bit(0)); // imm3 > 4
@@ -1797,7 +1949,7 @@ namespace cu::arm64{
             std::uint8_t op3_zero = !(op3.get_bit(5) | op3.get_bit(4) | op3.get_bit(3) | op3.get_bit(2) | op3.get_bit(1) | op3.get_bit(0));
             std::uint8_t is_addsub_carry = op1 & op2_zero & op3_zero;
             cu_result_t res_addsub_carry;
-            {
+            if (!Direct || is_addsub_carry) {
                 std::uint8_t cur_c = nzcv_reg_.out().get_bit(common::types::c_offset);
                 bits_t<5> alu_op;
                 alu_op.set_bit(2, op0);   // sub
@@ -1815,7 +1967,7 @@ namespace cu::arm64{
                 & (!op2.get_bit(3)) & op2.get_bit(2) & op2.get_bit(1) & (!op2.get_bit(0))
                 & (!op3.get_bit(5)) & (!op3.get_bit(4)) & op3.get_bit(3) & (!op3.get_bit(2));
             cu_result_t res_var_shift;
-            {
+            if (!Direct || is_var_shift) {
                 bits_t<3> sh_flags = arm_shift_to_flags(bits_t<2>(op3.data));
                 bits_t<5> alu_op;
                 alu_op.set_bit(3, 0x01); // Shift
@@ -1834,7 +1986,7 @@ namespace cu::arm64{
                 & (!op2.get_bit(3)) & op2.get_bit(2) & (!op2.get_bit(1)) & (!op2.get_bit(0))
                 & (!op3.get_bit(1));
             cu_result_t res_csel;
-            {
+            if (!Direct || is_csel) {
                 std::uint8_t cond_holds = eval_cond(bits_t<4>(command.data >> 12));
                 std::uint8_t cond_false = !cond_holds;
                 std::uint8_t op2_bit = op3.get_bit(0); // bit 10
@@ -1856,7 +2008,7 @@ namespace cu::arm64{
                 & (!op2.get_bit(3)) & (!op2.get_bit(2)) & op2.get_bit(1) & (!op2.get_bit(0))
                 & (!op3.get_bit(0)) & (!destination.get_bit(4));
             cu_result_t res_ccmp;
-            {
+            if (!Direct || is_ccmp) {
                 std::uint8_t is_imm = op3.get_bit(1); // bit 11: 0=reg, 1=imm5
                 std::uint8_t cond_holds = eval_cond(bits_t<4>(command.data >> 12));
 
@@ -1875,7 +2027,7 @@ namespace cu::arm64{
                 & (!op2.get_bit(3)) & op2.get_bit(2) & op2.get_bit(1) & (!op2.get_bit(0))
                 & (!op3.get_bit(5)) & (!op3.get_bit(4)) & (!op3.get_bit(3)) & (!op3.get_bit(2)) & op3.get_bit(1);
             cu_result_t res_div;
-            {
+            if (!Direct || is_div) {
                 std::uint8_t is_sdiv = op3.get_bit(0); // 0=UDIV, 1=SDIV
                 res_div.op1 = rn_zr;
                 res_div.op2 = rm_val;
@@ -1887,7 +2039,7 @@ namespace cu::arm64{
             //    op0 == 0, s == 0, op1 == 1, op2[3] == 1 (bits[28:24] == 11011)
             std::uint8_t is_dp3 = (!op0) & (!s) & op1 & op2.get_bit(3);
             cu_result_t res_mul;
-            {
+            if (!Direct || is_dp3) {
                 std::uint8_t op31_2 = op2.get_bit(2);
                 std::uint8_t op31_1 = op2.get_bit(1);
                 std::uint8_t op31_0 = op2.get_bit(0);
@@ -1937,7 +2089,7 @@ namespace cu::arm64{
             std::uint8_t op3_hi_zero  = !(op3.get_bit(5) | op3.get_bit(4) | op3.get_bit(3));
             std::uint8_t is_dp1 = op0 & (!s) & op1 & op2_is_0110 & opcode2_zero & op3_hi_zero;
             cu_result_t res_dp1;
-            {
+            if (!Direct || is_dp1) {
                 std::uint8_t c2 = op3.get_bit(2);
                 std::uint8_t c1 = op3.get_bit(1);
                 std::uint8_t c0 = op3.get_bit(0);
@@ -1980,6 +2132,8 @@ namespace cu::arm64{
             return make_unsupported(); // Not supported
         }
     };
+
+    using Arm64Cu = BasicArm64Cu<false>;
 }
 
 #endif
