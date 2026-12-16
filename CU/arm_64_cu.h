@@ -8,13 +8,14 @@
 #include <utility>
 
 #include "ALU/alu.h"
+#include "bus/memory_bus.h"
 #include "common/common_functions.h"
 #include "common/common_types.h"
-#include "Memory/ram.h"
 #include "Register/D_flip_flop/flip_flop.h"
 #include "perf/integer_ops.h"
 
 namespace cu::arm64{
+    using bus::MemoryBus;
     using common::types::bits_t;
     using common::types::bits_cal_result_t;
     using common::functions::mux;
@@ -138,8 +139,8 @@ namespace cu::arm64{
     public:
         using SvcHandler = std::function<void(BasicArm64Cu&, std::uint16_t)>;
 
-        explicit BasicArm64Cu(std::size_t ram_bytes = Ram::default_size)
-            : ram_(ram_bytes) {}
+        explicit BasicArm64Cu(std::size_t ram_bytes = Ram::default_size, std::uint64_t ram_base = 0)
+            : bus_(ram_bytes, ram_base) {}
 
         inline bits_t<32> fetch() const {
             bits_t<32> command;
@@ -271,7 +272,11 @@ namespace cu::arm64{
             const std::size_t elem_bytes = std::size_t{1} << size_code.data;
             const auto access_bytes = elem_bytes * (is_pair ? 2 : 1);
             if(is_mem){
-                if(!ram_.contains(mem_addr.data, access_bytes)) return CycleStatus::data_out_of_bounds;
+                const auto access = is_store ? MemoryBus::Access::write : MemoryBus::Access::read;
+                const bool mapped = (is_excl || is_cas)
+                    ? bus_.contains_ram(mem_addr.data, access_bytes)
+                    : bus_.contains(mem_addr.data, access_bytes, access);
+                if(!mapped) return CycleStatus::data_out_of_bounds;
                 if((is_excl || is_cas || is_ordered) && (mem_addr.data & (access_bytes - 1)) != 0){
                     return CycleStatus::unaligned_data;
                 }
@@ -279,12 +284,15 @@ namespace cu::arm64{
 
             const auto mem_addr2 = add_address(mem_addr, elem_bytes);
             const auto size = static_cast<std::uint8_t>(size_code.data);
+            const std::uint8_t do_load = is_mem & ((!is_store) | is_cas);
             bits_t<64> raw_load1, load_val1, load_val2;
-            if (!Direct || (is_mem && (!is_store || is_cas))) {
-                raw_load1 = ram_.read(mem_addr.data, size);
+            if (do_load) {
+                if (!bus_.try_read(mem_addr.data, size, raw_load1)) return CycleStatus::data_out_of_bounds;
                 load_val1 = extend_loaded_value(raw_load1, size_code, sign_ext);
-                if (!Direct || is_pair) {
-                    load_val2 = extend_loaded_value(ram_.read(mem_addr2.data, size), size_code, sign_ext);
+                if (is_pair) {
+                    bits_t<64> raw_load2;
+                    if (!bus_.try_read(mem_addr2.data, size, raw_load2)) return CycleStatus::data_out_of_bounds;
+                    load_val2 = extend_loaded_value(raw_load2, size_code, sign_ext);
                 }
             }
 
@@ -302,10 +310,14 @@ namespace cu::arm64{
             }
 
             const std::uint8_t do_store = is_mem & ((is_store & ((!is_excl) | excl_store_ok)) | (is_cas & cas_match));
-            const std::uint8_t do_load  = is_mem & ((!is_store) | is_cas);
-
-            ram_.write(mem_addr.data, decoded_command.mem.store_val, size, do_store);
-            ram_.write(mem_addr2.data, decoded_command.mem.store_val2, size, do_store & is_pair);
+            if (do_store) {
+                if (!bus_.try_write(mem_addr.data, size, decoded_command.mem.store_val)) {
+                    return CycleStatus::data_out_of_bounds;
+                }
+                if (is_pair && !bus_.try_write(mem_addr2.data, size, decoded_command.mem.store_val2)) {
+                    return CycleStatus::data_out_of_bounds;
+                }
+            }
 
             // Exclusive 모니터 갱신: LDXR/LDXP 설정, 비-exclusive Store가 감시 영역에 기록하면 해제
             if(is_mem && is_excl && !is_store){
@@ -313,9 +325,10 @@ namespace cu::arm64{
                 excl_addr_  = mem_addr.data;
                 excl_size_  = static_cast<std::uint8_t>(access_bytes);
             } else if(do_store && !is_excl && excl_valid_){
-                const std::uint64_t s_end = mem_addr.data + access_bytes;
-                const std::uint64_t e_end = excl_addr_ + excl_size_;
-                if(mem_addr.data < e_end && excl_addr_ < s_end){
+                const bool overlaps = mem_addr.data <= excl_addr_
+                    ? excl_addr_ - mem_addr.data < access_bytes
+                    : mem_addr.data - excl_addr_ < excl_size_;
+                if(overlaps){
                     excl_valid_ = false;
                 }
             }
@@ -460,16 +473,18 @@ namespace cu::arm64{
         inline void reset_cycles() { total_cycles_ = 0; }
 
         // 메모리 접근 및 프로그램 적재 도우미
-        inline Ram& ram() { return ram_; }
-        inline const Ram& ram() const { return ram_; }
+        inline MemoryBus& bus() { return bus_; }
+        inline const MemoryBus& bus() const { return bus_; }
+        inline Ram& ram() { return bus_.ram(); }
+        inline const Ram& ram() const { return bus_.ram(); }
 
         inline bool load_program(std::uint64_t base_addr, const std::uint32_t* instructions, std::size_t count){
-            return ram_.load_program(base_addr, instructions, count);
+            return bus_.load_program(base_addr, instructions, count);
         }
 
         template <std::size_t N>
         inline bool load_program(std::uint64_t base_addr, const std::uint32_t (&instructions)[N]){
-            return ram_.load_program(base_addr, instructions);
+            return load_program(base_addr, instructions, N);
         }
 
         // 외부 테스트 및 상태 확인용 접근자
@@ -537,7 +552,7 @@ namespace cu::arm64{
         Register<64> pc_reg_;
         Register<4> nzcv_reg_;
         Register<64> tpidr_el0_reg_;
-        Ram ram_;
+        MemoryBus bus_;
         std::conditional_t<Direct, direct_op_state_t, micro_op_state_t> uop_;
         std::uint64_t total_cycles_ = 0;
         bool halted_ = false;
@@ -571,8 +586,7 @@ namespace cu::arm64{
         inline CycleStatus fetch_instruction(bits_t<32>& command) const {
             const auto address = pc_reg_.out().data;
             if((address & 0x03) != 0) return CycleStatus::unaligned_pc;
-            if(!ram_.contains(address, 4)) return CycleStatus::fetch_out_of_bounds;
-            command = ram_.read32(address);
+            if(!bus_.try_fetch32(address, command)) return CycleStatus::fetch_out_of_bounds;
             return CycleStatus::success;
         }
 

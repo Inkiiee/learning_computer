@@ -20,9 +20,9 @@
 
 첫 목표는 운영체제나 libc 없이 빌드한 AArch64 ELF를 실행해 PL011 UART로 한 줄을 출력하는 것입니다. `clang --target=aarch64-none-elf` 또는 `aarch64-linux-gnu-gcc`로 `-ffreestanding -mgeneral-regs-only`를 사용해 컴파일합니다. 스택을 초기화하는 `_start`를 제공하고, 진입점과 RAM 배치 주소를 지정한 링크 스크립트로 `-nostdlib -static` 링크를 합니다.
 
-1. **주소 버스(`MemoryBus`) + PL011 UART MMIO**
-   - 물리 RAM(예: `0x40000000` 베이스)과 MMIO 장치(`0x09000000` PL011 UART)를 주소 범위로 라우팅.
-   - 게스트가 `UARTDR`에 직접 쓴 바이트를 시뮬레이터의 표준 출력으로 보냅니다. 이후 `printf`/`puts`를 사용하려면 게스트 libc의 출력 함수(예를 들어 Newlib의 `_write`)를 UART에 연결합니다.
+1. **PL011 UART MMIO**
+   - Raw 바이너리 실행에서 PL011을 `0x09000000`에 연결합니다. 게스트는 송신을 활성화한 뒤 `UARTDR`에 바이트를 써서 호스트 표준 출력으로 보낼 수 있습니다.
+   - ELF 적재를 추가한 뒤 베어메탈 C 프로그램의 출력 함수를 UART에 연결합니다.
 2. **간이 ELF64 (`EM_AARCH64`) 로더**
    - `e_machine == 183`을 확인하고 `PT_LOAD` 세그먼트를 링크 스크립트에서 지정한 RAM 주소에 적재합니다. `e_entry`를 초기 `PC`로 사용합니다.
 3. **트레이스 디스어셈블러**

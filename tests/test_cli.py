@@ -46,7 +46,9 @@ class CliTests(unittest.TestCase):
             with self.subTest(binary=name, trace=trace, backend="gate"):
                 self.assertEqual(gate.returncode, exit_code, gate)
                 if stdout:
-                    self.assertIn(stdout, gate.stdout)
+                    fragments = (stdout,) if isinstance(stdout, str) else stdout
+                    for fragment in fragments:
+                        self.assertIn(fragment, gate.stdout)
                 else:
                     self.assertEqual(gate.stdout, "")
                 if stderr:
@@ -137,6 +139,41 @@ class CliTests(unittest.TestCase):
         self.check_binary(
             "mul_complete", program, args=("--max-cycles", "100"),
             stdout="Cycles=100 | Halted=yes (code=42", trace_text="+97 cyc",
+        )
+
+    def test_pl011_transmit(self):
+        program = instructions(
+            0xD2A12001,  # MOVZ X1, #0x900, LSL #16  (PL011 base)
+            0x52800E00,  # MOVZ W0, #0x70  (8-bit data and FIFO enable)
+            0xB9002C20,  # STR W0, [X1, #0x2c]  (UARTLCR_H)
+            0xB9403024,  # LDR W4, [X1, #0x30]  (UARTCR reset value)
+            0x528009E0,  # MOVZ W0, #'O'
+            0x39000020,  # STRB W0, [X1]  (UARTDR)
+            0x52800960,  # MOVZ W0, #'K'
+            0x79000020,  # STRH W0, [X1]
+            0x52800140,  # MOVZ W0, #'\n'
+            0xB9000020,  # STR W0, [X1]
+            0xB9401825,  # LDR W5, [X1, #0x18]  (UARTFR with queued data)
+            0x52800020,  # MOVZ W0, #1  (UARTEN alone)
+            0xB9003020,  # STR W0, [X1, #0x30]
+            0xB9401826,  # LDR W6, [X1, #0x18]  (data still queued)
+            0x52806020,  # MOVZ W0, #0x301  (UARTEN and TXE)
+            0xB9003020,  # STR W0, [X1, #0x30]  (drain TX FIFO)
+            0xB9401827,  # LDR W7, [X1, #0x18]  (TXFE and RXFE)
+            0xB94FE028,  # LDR W8, [X1, #0xfe0]  (UARTPeriphID0)
+            HLT_42,
+        )
+        self.check_binary(
+            "pl011_tx", program,
+            stdout=(
+                "OK\n",
+                "X04 = 0x0000000000000300",
+                "X05 = 0x0000000000000018",
+                "X06 = 0x0000000000000018",
+                "X07 = 0x0000000000000090",
+                "X08 = 0x0000000000000011",
+                "Cycles=19 | Halted=yes (code=42",
+            ),
         )
 
     def test_ram_capacity(self):

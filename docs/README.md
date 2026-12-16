@@ -33,6 +33,10 @@
 │   └── BitManip/bit_manip.h      # 비트 조작기 (RBIT/REV16/REV32/REV/CLZ/CLS)
 ├── Memory/
 │   └── ram.h                     # Little-Endian 바이트 배열 RAM (기본 64KB, 경계 검사)
+├── bus/
+│   └── memory_bus.h               # 물리 주소를 RAM 또는 MMIO 장치로 전달
+├── devices/
+│   └── pl011.h                    # PL011 UART의 폴링 송신 모델
 ├── CU/
 │   └── arm_64_cu.h               # ARM64 Control Unit (Fetch/Decode/Execute, 멀티사이클 FSM, 시스템·원자 연산)
 ├── perf/
@@ -90,6 +94,26 @@ g++ -O2 -std=c++17 -Wall -Wextra -I . arm64_cpu.cpp -o arm64_cpu
 
    첫 인자에 `--perf`를 주면 레지스터 배열과 C++ 정수 연산을 사용하는 백엔드를 선택합니다. 명령어 인코딩 규칙, RAM, 종료 코드, 시뮬레이션 사이클은 기본 게이트 모드와 공유합니다. 곱셈과 나눗셈은 결과를 먼저 계산하고 해당 명령의 마지막 시뮬레이션 사이클에 기록합니다.
 
+### PL011 UART 송신
+
+Raw 바이너리 실행 모드는 물리 주소 `0x09000000`에 PL011을 연결합니다. `UARTLCR_H`에서 8비트 데이터 형식을 설정하고 `UARTCR`의 `UARTEN`과 `TXE`를 켜면, `UARTDR`에 쓴 바이트가 호스트 표준 출력으로 전달됩니다. FIFO가 찼는지는 `UARTFR`의 `TXFF`로 확인할 수 있습니다. 송신은 활성화된 상태에서 동기식으로 처리됩니다. [Arm PL011 명세](https://documentation-service.arm.com/static/5e8e36c2fd977155116a90b5#page=49)
+
+```asm
+movz    x1, #0x900, lsl #16
+mov     w0, #0x60
+str     w0, [x1, #0x2c]       // UARTLCR_H (8-bit)
+mov     w0, #0x301
+str     w0, [x1, #0x30]       // UARTCR
+1:
+ldr     w2, [x1, #0x18]       // UARTFR
+tbnz    w2, #5, 1b            // TXFF
+mov     w0, #0x41
+strb    w0, [x1]              // UARTDR ('A')
+mov     w0, #10
+strb    w0, [x1]              // UARTDR (newline)
+hlt     #0
+```
+
 ## CLI 회귀 테스트
 
 저장소 루트에서 위의 명령으로 시뮬레이터를 빌드한 뒤, 실행 파일 경로를 테스트 스크립트에 전달합니다. 테스트에는 Python 3 표준 라이브러리만 사용합니다.
@@ -106,6 +130,6 @@ Linux
 python3 tests/test_cli.py ./arm64_cpu
 ```
 
-테스트는 임시 디렉터리에 AArch64 raw 바이너리를 생성해 17개 시나리오를 두 백엔드에서 일반 모드와 `--trace` 모드로 각각 실행합니다. 종료 코드, 레지스터 상태, 멀티사이클 명령의 진행 상태와 64KiB 적재 경계를 비교합니다. 내장 자가 테스트와 데모도 두 백엔드에서 실행합니다.
+테스트는 임시 디렉터리에 AArch64 raw 바이너리를 생성해 18개 시나리오를 두 백엔드에서 일반 모드와 `--trace` 모드로 각각 실행합니다. 종료 코드, 레지스터 상태, 멀티사이클 명령의 진행 상태, 64KiB 적재 경계와 PL011 송신을 검증합니다. 내장 자가 테스트와 데모도 두 백엔드에서 실행합니다.
 
 [GitHub Actions 워크플로](../.github/workflows/cli-tests.yml)는 `main` 브랜치에 푸시하거나 `main`을 대상으로 하는 PR을 열고 갱신할 때 Windows/MSVC와 Linux/GCC에서 같은 테스트를 실행합니다. GitHub의 Actions 탭에서 수동 실행도 할 수 있습니다.

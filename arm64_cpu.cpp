@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "CU/arm_64_cu.h"
+#include "devices/pl011.h"
 #include "perf/arm64_cpu.h"
 
 using common::types::bits_t;
@@ -14,6 +15,8 @@ using namespace common::types;
 using namespace cu::arm64;
 
 namespace {
+
+constexpr std::uint64_t pl011_base = 0x09000000;
 
 void require(bool passed, const char* description) {
     if (!passed) {
@@ -84,6 +87,59 @@ void install_default_svc(Cpu& cpu, bool quiet = false) {
             c.halt(static_cast<std::uint16_t>(c.read_x(0).data));
         }
     });
+}
+
+template <typename Cpu>
+void check_memory_bus() {
+    constexpr std::uint64_t ram_base = 0x40000000;
+    constexpr std::uint64_t device_base = 0x09000000;
+    Cpu cpu(0x1000, ram_base);
+    unsigned reads = 0;
+    unsigned writes = 0;
+    std::uint64_t device_byte = 0;
+    const auto read = [&](std::uint64_t offset, std::size_t bytes) {
+        require(offset == 1 && bytes == 1, "MMIO read offset and width");
+        ++reads;
+        return device_byte | 0xAB00;
+    };
+    const auto write = [&](std::uint64_t offset, std::size_t bytes, std::uint64_t value) {
+        require(offset == 1 && bytes == 1, "MMIO write offset and width");
+        ++writes;
+        device_byte = value;
+    };
+    auto& bus = cpu.bus();
+    require(bus.map_mmio(device_base, 8, read, write), "map MMIO");
+    require(bus.map_mmio(device_base + 8, 8, read, {}), "map adjacent read-only MMIO");
+    require(!bus.map_mmio(device_base + 7, 2, read, write), "reject overlapping MMIO");
+    require(!bus.map_mmio(ram_base - 1, 2, read, write), "reject MMIO overlapping RAM");
+    require(!bus.map_mmio(~std::uint64_t{0}, 2, read, write), "reject wrapping MMIO");
+    require(!bus.try_write(device_base + 9, 0, 0x41), "reject write to read-only MMIO");
+
+    constexpr std::uint32_t program[] = {
+        0x91000024U, // ADD X4, X1, #0
+        0x39000420U, // STRB W0, [X1, #1]
+        0x39400422U, // LDRB W2, [X1, #1]
+        0xD4400000U, // HLT
+        0xA9000820U, // STP X0, X2, [X1]
+        0xC85FFC22U, // LDAXR X2, [X1]
+    };
+    require(!cpu.load_program(device_base, program), "reject program loading into MMIO");
+    require(cpu.load_program(ram_base, program), "load program at physical RAM base");
+    cpu.set_pc(ram_base);
+    cpu.write_x(0, 0x141);
+    cpu.write_x(1, device_base);
+    require(cpu.run(4) == 4 && cpu.is_halted(), "fetch and run at physical RAM base");
+    require(cpu.read_x(4).data == device_base, "compute MMIO address");
+    require(device_byte == 0x41 && cpu.read_x(2).data == 0x41, "MMIO byte transfer");
+    require(reads == 1 && writes == 1, "only explicit loads and stores access MMIO");
+
+    cpu.resume();
+    require(cpu.step_cycle_result().status == CycleStatus::data_out_of_bounds, "reject pair spanning devices");
+    cpu.set_pc(ram_base + 20);
+    require(cpu.step_cycle_result().status == CycleStatus::data_out_of_bounds, "reject exclusive MMIO load");
+    cpu.set_pc(device_base);
+    require(cpu.step_cycle_result().status == CycleStatus::fetch_out_of_bounds, "reject fetch from MMIO");
+    require(reads == 1 && writes == 1 && cpu.total_cycles() == 4, "failed accesses leave device and cycle state unchanged");
 }
 
 template <typename Cpu>
@@ -202,6 +258,7 @@ void run_self_tests() {
         require(cpu.read_x(11).data == 63 && cpu.read_x(12).data == 1, "CLS and RBIT edge cases");
     }
 
+    check_memory_bus<Cpu>();
     std::cout << "[PASS] Built-in ARM64 ISA self-tests passed.\n\n";
 }
 
@@ -358,7 +415,15 @@ int run_binary_file(const std::string& path, bool trace, std::uint64_t max_cycle
         return 1;
     }
 
+    devices::Pl011 uart([](std::uint8_t byte) { std::cout.put(static_cast<char>(byte)).flush(); });
     Cpu cpu;
+    if (!cpu.bus().map_mmio(
+            pl011_base, devices::Pl011::address_space_size,
+            [&](std::uint64_t offset, std::size_t bytes) { return uart.read(offset, bytes); },
+            [&](std::uint64_t offset, std::size_t bytes, std::uint64_t value) { uart.write(offset, bytes, value); })) {
+        std::cerr << "Failed to map PL011 UART.\n";
+        return 1;
+    }
     install_default_svc(cpu);
     for (std::size_t i = 0; i < raw.size(); ++i) {
         cpu.ram().write8(i, raw[i]);

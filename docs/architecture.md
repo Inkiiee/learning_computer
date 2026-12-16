@@ -12,13 +12,15 @@
 
 ```mermaid
 flowchart LR
-    RAM["Ram (Byte Array, LE)"] -->|try_fetch / read32| DEC["Arm64Cu::decode (6-way Parallel + mux)"]
+    BUS["MemoryBus"] -->|try_fetch32| DEC["Arm64Cu::decode (6-way Parallel + mux)"]
+    BUS <-->|RAM offset| RAM["Ram (Byte Array, LE)"]
+    BUS <-->|Device callbacks| MMIO["MMIO devices"]
     DEC -->|cu_result_t| EXEC["Arm64Cu::execute"]
     REGS["Register File (X0..X30, SP, PC, NZCV, TPIDR_EL0)"] -->|mux32 read1/read2| DEC
     EXEC -->|32/64-bit op[4:0]| ALU["alu::alu_cal (Adder / Shifter / Logic / BitManip)"]
     ALU -->|result + NZCV| EXEC
     EXEC -->|dmux32 write + tick| REGS
-    EXEC <-->|Load / Store / Pair / Excl / CAS| RAM
+    EXEC <-->|Load / Store / Pair / Excl / CAS| BUS
     EXEC <-->|MUL / DIV 1-op/cycle| FSM["Micro-op FSM (uop_)"]
     FSM -->|1 alu_cal per cycle| ALU
 ```
@@ -116,9 +118,9 @@ ARMv8-A A64 최상위 인코딩(`bits[28:25]`)에 따라 6개 디코더 결과�
 
 ---
 
-## 6. 메모리 (`Memory/ram.h`)
+## 6. RAM과 메모리 버스
 
-- `storage::memory::Ram`: 기본 64KB (`std::vector<std::uint8_t>`), Little-Endian 1/2/4/8바이트 읽기·쓰기.
-- `contains(addr, bytes)`로 오버플로 없이 범위 검증 수행.
-- `Arm64Cu::try_fetch()`는 4바이트 정렬(`(PC & 3) == 0`) 및 범위 검증 통과 시에만 명령어를 인출합니다.
-- `Arm64Cu::execute()`는 `LDAR`/`STLR`, `LDXR`/`STXR`/`LDXP`/`STXP`, `CAS`에 대해 접근 크기 기준 자연 정렬(`(addr & (access_bytes - 1)) == 0`)을 검사합니다.
+- `Arm64Cu(ram_bytes, ram_base)`에서 RAM 용량과 물리 시작 주소를 설정합니다. 기본값은 64KiB와 주소 `0`입니다. `load_program()`은 물리 주소를 받고, 호스트의 `ram()` 접근자는 RAM 내부 오프셋을 사용합니다.
+- `cpu.bus().map_mmio(base, bytes, read, write)`로 장치를 연결합니다. 읽기·쓰기 함수는 장치 시작 주소 기준 오프셋과 바이트 수를 받습니다. 겹치는 구간 등록과 구간 경계를 넘는 접근은 오류로 처리합니다.
+- 명령어 인출은 4바이트로 정렬된 RAM 주소를 사용합니다. Exclusive 명령과 `CAS`도 RAM에서 처리합니다. 일반 Load·Store는 RAM과 MMIO에 접근할 수 있으며, 두 레지스터를 읽거나 쓰는 명령은 전체 범위가 같은 구간에 속해야 합니다.
+- `LDAR`/`STLR`, `LDXR`/`STXR`, `LDXP`/`STXP`, `CAS`는 접근 크기에 맞는 자연 정렬을 검사합니다.
