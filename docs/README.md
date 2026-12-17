@@ -114,6 +114,24 @@ strb    w0, [x1]              // UARTDR (newline)
 hlt     #0
 ```
 
+### 베어메탈 C에서 `printf()` 실행
+
+`examples/pl011_printf/`의 `main.c`는 Picolibc의 `stdout`을 PL011에 연결합니다. 빌드에서 Picolibc의 `printf()`와 정수 포매터를 `-mgeneral-regs-only`로 컴파일하고, 주소 `0`에 배치한 ELF를 시뮬레이터용 raw 바이너리로 변환합니다.
+
+Ubuntu 22.04 또는 WSL에서 `make`, `clang-14`, `lld-14`, `llvm-14`, `picolibc-aarch64-linux-gnu` 패키지를 준비합니다. 저장소 루트에서 빌드한 시뮬레이터와 함께 다음 명령을 실행합니다.
+
+```bash
+work=$(mktemp -d)
+curl -fsSL https://archive.ubuntu.com/ubuntu/pool/universe/p/picolibc/picolibc_1.7.4.orig.tar.gz \
+  -o "$work/picolibc.tar.gz"
+tar -xf "$work/picolibc.tar.gz" -C "$work"
+make -C examples/pl011_printf PICOLIBC_SOURCE="$work/picolibc-1.7.4" BUILD_DIR="$work/guest"
+./arm64_cpu "$work/guest/printf.bin"
+./arm64_cpu --perf "$work/guest/printf.bin"
+```
+
+두 실행 모두 첫 줄에 `value = 42`를 출력하고 `HLT #0`으로 종료합니다.
+
 ## CLI 회귀 테스트
 
 저장소 루트에서 위의 명령으로 시뮬레이터를 빌드한 뒤, 실행 파일 경로를 테스트 스크립트에 전달합니다. 테스트에는 Python 3 표준 라이브러리만 사용합니다.
