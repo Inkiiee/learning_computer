@@ -53,7 +53,7 @@ void dump_registers(const Cpu& cpu) {
         std::cout << " (code=" << cpu.halt_code()
                   << (cpu.halted_by_brk() ? ", BRK" : ", HLT/SVC") << ")";
     }
-    std::cout << "\n";
+    std::cout << " | EL=" << cpu.exception_level() << "\n";
 }
 
 template <typename Cpu>
@@ -390,7 +390,7 @@ void print_execution_error(const CycleResult& cycle, std::uint64_t pc) {
 }
 
 template <typename Cpu>
-int run_binary_file(const std::string& path, bool trace, std::uint64_t max_cycles) {
+int run_binary_file(const std::string& path, bool trace, bool system, std::uint64_t max_cycles) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) {
         std::cerr << "Failed to open binary file: " << path << "\n";
@@ -424,7 +424,7 @@ int run_binary_file(const std::string& path, bool trace, std::uint64_t max_cycle
         std::cerr << "Failed to map PL011 UART.\n";
         return 1;
     }
-    install_default_svc(cpu);
+    if (!system) install_default_svc(cpu);
     for (std::size_t i = 0; i < raw.size(); ++i) {
         cpu.ram().write8(i, raw[i]);
     }
@@ -434,6 +434,7 @@ int run_binary_file(const std::string& path, bool trace, std::uint64_t max_cycle
     const auto has_budget = [&] { return max_cycles == 0 || cpu.total_cycles() < max_cycles; };
     while (!cpu.is_halted() && has_budget()) {
         const std::uint64_t pc_before = trace ? cpu.pc().data : 0;
+        const unsigned el_before = cpu.exception_level();
         const std::uint64_t cyc_before = cpu.total_cycles();
         auto cycle = cpu.step_cycle_result();
         while (cycle.status == CycleStatus::success && cpu.is_busy() && has_budget()) {
@@ -450,7 +451,9 @@ int run_binary_file(const std::string& path, bool trace, std::uint64_t max_cycle
                       << " | INSN=0x" << std::setw(8) << cycle.instruction.data
                       << " | +" << std::dec << delta << " cyc";
             if (cpu.is_busy()) std::cout << " (in progress)";
-            std::cout << "\n";
+            std::cout << " | EL=" << el_before;
+            if (cpu.exception_level() != el_before) std::cout << " -> " << cpu.exception_level();
+            std::cout << '\n';
         }
     }
 
@@ -468,16 +471,19 @@ int run_cli(int argc, char* argv[]) {
     if (argc >= 2) {
         std::string bin_path = argv[1];
         bool trace = false;
+        bool system = false;
         std::uint64_t max_cycles = 1000000;
         for (int i = 2; i < argc; ++i) {
             std::string arg = argv[i];
             if (arg == "--trace") {
                 trace = true;
+            } else if (arg == "--system") {
+                system = true;
             } else if (arg == "--max-cycles" && i + 1 < argc) {
                 max_cycles = std::strtoull(argv[++i], nullptr, 10);
             }
         }
-        return run_binary_file<Cpu>(bin_path, trace, max_cycles);
+        return run_binary_file<Cpu>(bin_path, trace, system, max_cycles);
     }
 
     run_self_tests<Cpu>();

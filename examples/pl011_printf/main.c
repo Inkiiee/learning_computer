@@ -29,8 +29,14 @@ static FILE uart_stdout = FDEV_SETUP_STREAM(uart_putc, NULL, NULL, _FDEV_SETUP_W
 FILE *const stdout = &uart_stdout;
 
 int main(void) {
+#ifdef EL0_SVC_DEMO
+    register int value __asm__("x0");
+    __asm__ volatile("svc #1" : "=r"(value) : : "x1", "memory");
+#else
+    const int value = 42;
+#endif
     *uart_reg(uartcr) = 0;
     *uart_reg(uartlcr_h) = word_length_8;
     *uart_reg(uartcr) = uart_enable | tx_enable;
-    return printf("value = %d\n", 42) < 0;
+    return printf("value = %d\n", value) < 0;
 }

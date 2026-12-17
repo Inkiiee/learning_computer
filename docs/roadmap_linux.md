@@ -1,6 +1,6 @@
 # 향후 확장 로드맵 (포트폴리오 정리 → OS / 리눅스 커널 부팅)
 
-현재 시뮬레이터는 **EL0(유저 공간) ARMv8-A 정수 핵심 ISA**를 대부분 실행할 수 있는 단계입니다.
+현재 시뮬레이터는 ARMv8-A 정수 핵심 ISA와 AArch64 EL0·EL1 사이의 `SVC`·`ERET`을 실행할 수 있습니다.
 목표 범위에 따라 다음 단계로 확장할 수 있도록 정리한 로드맵입니다.
 
 ---
@@ -36,8 +36,8 @@
 OS 커널 실행에 필요한 특권 모델과 가상 메모리를 추가하는 단계입니다.
 
 1. **예외 레벨(EL0 / EL1) 및 예외 처리**
-   - `VBAR_EL1`, `ELR_EL1`, `SPSR_EL1`, `ESR_EL1`, `FAR_EL1`, `SP_EL0`, `SP_EL1`, `CurrentEL`, `DAIF`, `SPSel`.
-   - 예외 진입(동기 예외, `SVC`, IRQ) 및 `ERET` 복귀 구현.
+   - `VBAR_EL1`, `ELR_EL1`, `SPSR_EL1`, `ESR_EL1`, `SP_EL0`, `SP_EL1` 기반 스택 선택과 `SVC`·`ERET` 경로를 구현했습니다. EL0에서 PL011로 출력하는 예제가 있습니다.
+   - 다음 단계는 `FAR_EL1` 및 명령·데이터 접근 예외와 IRQ 처리입니다.
 2. **MMU (4KB 페이지, 4단계 페이지 테이블 워크)**
    - `SCTLR_EL1`, `TCR_EL1`, `TTBR0_EL1`, `TTBR1_EL1`, `MAIR_EL1`, `TLBI`.
    - Instruction/Data Abort 예외 발생 → 커널 Page Fault 핸들러 연동.

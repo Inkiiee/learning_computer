@@ -6,6 +6,7 @@ MEMORY
 }
 
 __stack_top = 0xf000;
+__el0_stack_top = __stack_top - 0x800;
 
 SECTIONS
 {

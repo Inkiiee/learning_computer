@@ -8,7 +8,9 @@ import unittest
 
 
 RAM_SIZE = 64 * 1024
+HLT_0 = 0xD4400000
 HLT_42 = 0xD4400540
+ERET = 0xD69F03E0
 MOV_X1_1 = 0xD2800021
 MOV_X1_RAM_END = 0xD2A00021  # MOVZ X1, #1, LSL #16
 BR_X1 = 0xD61F0020
@@ -56,7 +58,9 @@ class CliTests(unittest.TestCase):
                 else:
                     self.assertEqual(gate.stderr, "")
                 if trace and trace_text:
-                    self.assertIn(trace_text, gate.stdout)
+                    fragments = (trace_text,) if isinstance(trace_text, str) else trace_text
+                    for fragment in fragments:
+                        self.assertIn(fragment, gate.stdout)
                 if not trace:
                     self.assertNotIn(" | INSN=", gate.stdout)
             with self.subTest(binary=name, trace=trace, backend="perf"):
@@ -174,6 +178,149 @@ class CliTests(unittest.TestCase):
                 "X08 = 0x0000000000000011",
                 "Cycles=19 | Halted=yes (code=42",
             ),
+        )
+
+    def test_svc_return_to_el0_and_pl011_output(self):
+        program = instructions(
+            0xD2810240,  # MOV X0, #0x812 (VBAR must read back as 0x800)
+            0xD518C000,  # MSR VBAR_EL1, X0
+            0xD538C00A,  # MRS X10, VBAR_EL1
+            0xD29A0000,  # MOV X0, #0xd000
+            0xD5184100,  # MSR SP_EL0, X0
+            0x10000080,  # ADR X0, user_entry (0x24)
+            0xD5184020,  # MSR ELR_EL1, X0
+            0xD518401F,  # MSR SPSR_EL1, XZR (EL0t)
+            ERET,
+            0xEB1F03FF,  # user_entry: CMP XZR, XZR (NZCV = ZC)
+            0xD4024681,  # SVC #0x1234
+            0xD53B4202,  # MRS X2, NZCV
+            0x910003E3,  # MOV X3, SP
+            0xAA0003EC,  # MOV X12, X0 (the SVC result)
+            0xD2A12001,  # MOVZ X1, #0x900, LSL #16
+            0x52800E00,  # MOV W0, #0x70 (8-bit data and FIFO enable)
+            0xB9002C20,  # STR W0, [X1, #0x2c]
+            0x10000200,  # ADR X0, prefix (0x84)
+            0x3840140D,  # next_char: LDRB W13, [X0], #1
+            0x3400006D,  # CBZ W13, digits
+            0xB900002D,  # STR W13, [X1]
+            0x17FFFFFD,  # B next_char
+            0x5280014E,  # digits: MOV W14, #10
+            0x1ACE098F,  # UDIV W15, W12, W14
+            0x1B0EB1EC,  # MSUB W12, W15, W14, W12
+            0x1100C1EF,  # ADD W15, W15, #'0'
+            0x1100C18C,  # ADD W12, W12, #'0'
+            0xB900002F,  # STR W15, [X1]
+            0xB900002C,  # STR W12, [X1]
+            0xB900002E,  # STR W14, [X1] (newline)
+            0x52806020,  # MOV W0, #0x301 (UARTEN and TXE)
+            0xB9003020,  # STR W0, [X1, #0x30] (drain TX FIFO)
+            HLT_0,
+        ) + b"value = \0"
+        program = program.ljust(0xC00, b"\0") + instructions(
+            0xD5385204,  # MRS X4, ESR_EL1
+            0xD5384025,  # MRS X5, ELR_EL1
+            0xD5384006,  # MRS X6, SPSR_EL1
+            0xD5384247,  # MRS X7, CurrentEL
+            0xD53B4228,  # MRS X8, DAIF
+            0x910003E9,  # MOV X9, SP (EL1 stack)
+            0xD51B421F,  # MSR NZCV, XZR (ERET must restore the saved flags)
+            0xD2800540,  # MOV X0, #42
+            ERET,
+        )
+        self.check_binary(
+            "svc_el0_pl011", program, args=("--system",),
+            stdout=(
+                "value = 42\n",
+                "X02 = 0x0000000060000000",  # restored NZCV
+                "X03 = 0x000000000000d000",  # SP_EL0
+                "X04 = 0x0000000056001234",  # SVC syndrome and immediate
+                "X05 = 0x000000000000002c",  # PC after SVC
+                "X06 = 0x0000000060000000",  # NZCV with EL0t and DAIF clear
+                "X07 = 0x0000000000000004",  # CurrentEL at EL1
+                "X08 = 0x00000000000003c0",  # masked DAIF at EL1
+                "X09 = 0x000000000000f000",  # SP_EL1
+                "X10 = 0x0000000000000800",  # aligned vector base
+                "Halted=yes (code=0, HLT/SVC) | EL=0",
+            ),
+            trace_text=(
+                "PC=0x0020 | INSN=0xd69f03e0 | +1 cyc | EL=1 -> 0",
+                "PC=0x0028 | INSN=0xd4024681 | +1 cyc | EL=0 -> 1",
+                "PC=0x0c20 | INSN=0xd69f03e0 | +1 cyc | EL=1 -> 0",
+                "PC=0x007c | INSN=0xb9003020 | +1 cyc | EL=0",
+            ),
+        )
+
+    def test_same_el_svc_vectors(self):
+        for spsel, vector, stack in ((0, 0x800, 0xD000), (1, 0xA00, 0xF000)):
+            program = instructions(
+                0xD2810000,  # MOV X0, #0x800
+                0xD518C000,  # MSR VBAR_EL1, X0
+                0xD29A0000,  # MOV X0, #0xd000
+                0xD5184100,  # MSR SP_EL0, X0
+                0xD2800001 | (spsel << 5),  # MOV X1, #spsel
+                0xD5184201,  # MSR SPSel, X1
+                0xD40000E1,  # SVC #7
+                HLT_0,
+            )
+            program = program.ljust(vector, b"\0") + instructions(
+                0xD5384002,  # MRS X2, SPSR_EL1
+                0xD5385203,  # MRS X3, ESR_EL1
+                0x910003E5,  # MOV X5, SP (exception handler uses SP_EL1)
+                ERET,
+            )
+            self.check_binary(
+                f"svc_el1_spsel_{spsel}", program, args=("--system",),
+                stdout=(
+                    f"X02 = 0x{0x3C4 + spsel:016x}",
+                    "X03 = 0x0000000056000007",
+                    "X05 = 0x000000000000f000",
+                    f"SP  = 0x{stack:016x}",
+                    "Halted=yes (code=0, HLT/SVC) | EL=1",
+                ),
+                trace_text=f"PC=0x{vector:04x} | INSN=0xd5384002",
+            )
+
+    def test_privileged_instructions_trap_in_el0(self):
+        boot = instructions(
+            0xD2810000,  # MOV X0, #0x800
+            0xD518C000,  # MSR VBAR_EL1, X0
+            0xD2800300,  # MOV X0, #0x18
+            0xD5184020,  # MSR ELR_EL1, X0
+            0xD518401F,  # MSR SPSR_EL1, XZR (EL0t)
+            ERET,
+        )
+        for name, word in (("eret", ERET), ("mrs", 0xD5384242), ("msr", 0xD518C000)):
+            program = (boot + instructions(word, HLT_42)).ljust(0xC00, b"\0") + instructions(
+                0xD5385203,  # MRS X3, ESR_EL1
+                0xD5384024,  # MRS X4, ELR_EL1
+                HLT_0,
+            )
+            self.check_binary(
+                f"el0_privileged_{name}", program, args=("--system",),
+                stdout=("X03 = 0x0000000002000000", "X04 = 0x0000000000000018",
+                        "Halted=yes (code=0, HLT/SVC) | EL=1"),
+            )
+
+    def test_illegal_exception_return(self):
+        program = instructions(
+            0xD2810000,  # MOV X0, #0x800
+            0xD518C000,  # MSR VBAR_EL1, X0
+            0xD2800380,  # MOV X0, #0x1c
+            0xD5184020,  # MSR ELR_EL1, X0
+            0xD2800180,  # MOV X0, #0xc (EL3t)
+            0xD5184000,  # MSR SPSR_EL1, X0
+            ERET,
+            HLT_42,
+        ).ljust(0xA00, b"\0") + instructions(
+            0xD5384002,  # MRS X2, SPSR_EL1
+            0xD5385203,  # MRS X3, ESR_EL1
+            0xD5384024,  # MRS X4, ELR_EL1
+            HLT_0,
+        )
+        self.check_binary(
+            "illegal_return", program, args=("--system",),
+            stdout=("X02 = 0x0000000000100005", "X03 = 0x000000003a000000",
+                    "X04 = 0x000000000000001c", "Halted=yes (code=0, HLT/SVC) | EL=1"),
         )
 
     def test_ram_capacity(self):

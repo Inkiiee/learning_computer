@@ -16,7 +16,7 @@ flowchart LR
     BUS <-->|RAM offset| RAM["Ram (Byte Array, LE)"]
     BUS <-->|Device callbacks| MMIO["MMIO devices"]
     DEC -->|cu_result_t| EXEC["Arm64Cu::execute"]
-    REGS["Register File (X0..X30, SP, PC, NZCV, TPIDR_EL0)"] -->|mux32 read1/read2| DEC
+    REGS["Register File (X0..X30, SP_EL0/SP_EL1, PC, NZCV, TPIDR_EL0)"] -->|mux32 read1/read2| DEC
     EXEC -->|32/64-bit op[4:0]| ALU["alu::alu_cal (Adder / Shifter / Logic / BitManip)"]
     ALU -->|result + NZCV| EXEC
     EXEC -->|dmux32 write + tick| REGS
@@ -93,7 +93,7 @@ ARMv8-A A64 최상위 인코딩(`bits[28:25]`)에 따라 6개 디코더 결과�
   - `[15]`: `unsupported` (`1`=미지원·미정의·실행 거절)
 - **`mem`** (`cu_mem_t`): `store_val`, `store_val2`, `rn`(writeback 대상), `rt2`(Pair 2번째 대상), `ctrl` (`bits_t<11>`: `is_mem`, `is_store`, `is_pair`, `size_code[1:0]`, `sign_ext`, `writeback`, `post_index`, `is_excl`, `is_cas`, `is_ordered`).
 - **`mcycle`** (`cu_mcycle_t`): `op3`(`Ra` 누적값), `ctrl` (`bits_t<4>`: `is_mcycle`, `kind[1:0]`, `sub_or_signed`).
-- **`sys`** (`cu_sys_t`): `imm16`, `ctrl` (`bits_t<4>`: `is_sys`, `sys_op[2:0]` — `HLT`/`BRK`/`SVC`/`MSR_TPIDR_EL0`/`CLREX`).
+- **`sys`** (`cu_sys_t`): 예외 즉시값 또는 시스템 레지스터 번호를 담는 `imm16`과 `ctrl`(`is_sys`, `sys_op[2:0]`). `HLT`, `BRK`, `SVC`, `ERET`, `MRS`, `MSR`, `CLREX`를 제어합니다.
 
 ### 5.3 멀티사이클 마이크로옵 FSM (`uop_`)
 곱셈·나눗셈 명령어가 `execute()`에 진입하면 `PC` 증가를 멈추고(`is_busy() == true`), 아키텍처 레지스터(`X0..X30`)와 분리된 내부 임시 레지스터(`reg_a`, `reg_b`, `reg_acc`, `reg_q`, `iter`, `phase`)를 사용해 **매 클록 `alu::alu_cal`을 정확히 1회씩** 실행합니다.
@@ -110,11 +110,17 @@ ARMv8-A A64 최상위 인코딩(`bits[28:25]`)에 따라 6개 디코더 결과�
 - `step()`: 명령어 **1개가 완전히 끝날 때까지** 실행.
 - `run(max_cycles)`: `HLT`/`BRK`/오류 또는 최대 사이클 도달까지 RAM에서 `try_fetch()`하며 실행.
 - `HLT`/`BRK` 정지 시 `PC`는 해당 명령어에 머물며, `resume()` 호출 시 기본적으로 다음 명령(`PC + 4`)에서 재개합니다. 정지 중 `set_pc()`를 호출하면 지정한 주소에서 재개합니다.
-- **로컬 Exclusive 모니터**: `LDXR`/`LDXP`가 `(excl_valid_, excl_addr_, excl_size_)`를 설정하고, `STXR`/`STXP`는 주소·크기 일치 시에만 메모리에 기록 후 `Ws = 0`(성공) / `1`(실패)을 반환합니다. `CLREX` 또는 감시 영역과 겹치는 일반 Store가 발생하면 모니터가 해제됩니다.
+- **로컬 Exclusive 모니터**: `LDXR`/`LDXP`가 `(excl_valid_, excl_addr_, excl_size_)`를 설정하고, `STXR`/`STXP`는 주소·크기 일치 시에만 메모리에 기록 후 `Ws = 0`(성공) / `1`(실패)을 반환합니다. `CLREX`, `ERET` 또는 감시 영역과 겹치는 일반 Store가 발생하면 모니터가 해제됩니다.
 
 ### 5.5 직접 정수 연산 백엔드
 
 `--perf`는 `perf::Arm64Cu`를 선택합니다. `BasicArm64Cu`는 두 백엔드에 명령어 해석 규칙, RAM 접근, 예외 상태, 레지스터 기록 시점을 제공합니다. 기본 모드는 병렬 디코드와 비트 단위 데이터패스를 사용합니다. 직접 연산 모드는 인코딩에 맞는 디코더를 호출하고, 레지스터 배열에서 값을 읽어 해당 폭의 C++ 연산을 수행합니다. 곱셈과 나눗셈은 직접 계산한 결과를 보관하고 지정된 사이클이 끝나면 `PC`와 목적지 레지스터를 갱신합니다.
+
+### 5.6 EL0·EL1 동기 예외
+
+CPU는 `EL1h`에서 시작합니다. `EL1h`는 `SP_EL1`을 사용하고 `EL0t`와 `EL1t`는 `SP_EL0`을 사용합니다. 게스트 `SVC`는 `PC + 4`를 `ELR_EL1`에, 모드·`NZCV`·`DAIF`를 `SPSR_EL1`에, 예외 클래스와 즉시값을 `ESR_EL1`에 저장합니다. 이어 `EL1h`로 전환하고 `DAIF`를 마스킹합니다. 동기 벡터는 진입 전 모드에 따라 `VBAR_EL1 + 0x000`(`EL1t`), `+0x200`(`EL1h`), `+0x400`(`EL0t`)을 사용합니다. `ERET`은 저장된 실행 상태와 주소를 복구합니다. [Arm AArch64 예외 모델](https://documentation-service.arm.com/static/67ac57fb091bfc3e0a9479cc#page=35)
+
+EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령 예외를 발생시킵니다. 두 EL은 같은 물리 주소 공간을 사용하므로 EL0 예제도 PL011 MMIO에 직접 접근합니다. IRQ와 명령·데이터 접근 예외는 향후 MMU와 장치 작업에서 다룹니다.
 
 ---
 

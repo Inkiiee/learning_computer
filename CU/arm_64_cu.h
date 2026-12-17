@@ -94,19 +94,20 @@ namespace cu::arm64{
 
     // cu_sys_t::ctrl (4 bits) 레이아웃 (시스템/예외 명령어 제어)
     // [0]   : is_sys (1: 예외/특수 시스템 명령어)
-    // [3:1] : sys_op (001=HLT, 010=BRK, 011=SVC, 100=MSR_TPIDR_EL0, 101=CLREX)
+    // [3:1] : sys_op (HLT, BRK, SVC, MSR, CLREX, MRS, ERET)
     constexpr inline std::uint8_t sys_is_sys_offset = 0;
     constexpr inline std::uint8_t sys_op_offset     = 1;
 
-    constexpr inline std::uint8_t sys_op_none      = 0;
-    constexpr inline std::uint8_t sys_op_hlt       = 1;
-    constexpr inline std::uint8_t sys_op_brk       = 2;
-    constexpr inline std::uint8_t sys_op_svc       = 3;
-    constexpr inline std::uint8_t sys_op_msr_tpidr = 4;
-    constexpr inline std::uint8_t sys_op_clrex     = 5;
+    constexpr inline std::uint8_t sys_op_hlt   = 1;
+    constexpr inline std::uint8_t sys_op_brk   = 2;
+    constexpr inline std::uint8_t sys_op_svc   = 3;
+    constexpr inline std::uint8_t sys_op_msr   = 4;
+    constexpr inline std::uint8_t sys_op_clrex = 5;
+    constexpr inline std::uint8_t sys_op_mrs   = 6;
+    constexpr inline std::uint8_t sys_op_eret  = 7;
 
     struct cu_sys_t{
-        bits_t<16> imm16;
+        bits_t<16> imm16; // 예외 즉시값 또는 MRS/MSR의 시스템 레지스터 번호
         bits_t<4>  ctrl;
     };
 
@@ -196,47 +197,17 @@ namespace cu::arm64{
 
     private:
         inline CycleStatus execute_instruction(const cu_result_t& decoded_command){
+            if(illegal_execution_state_){
+                take_synchronous_exception(pc_reg_.out(), esr_a64 | esr_illegal_state);
+                ++total_cycles_;
+                return CycleStatus::success;
+            }
             if(decoded_command.options.get_bit(opt_unsupported_offset)){
                 return CycleStatus::unsupported_instruction;
             }
 
-            // 예외/특수 시스템 명령어 처리 (HLT / BRK / SVC / MSR TPIDR_EL0)
             if(decoded_command.sys.ctrl.get_bit(sys_is_sys_offset)){
-                const std::uint8_t sop = static_cast<std::uint8_t>((decoded_command.sys.ctrl.data >> sys_op_offset) & 0x07);
-                const std::uint16_t imm16 = static_cast<std::uint16_t>(decoded_command.sys.imm16.data);
-
-                if(sop == sys_op_hlt || sop == sys_op_brk){
-                    halt(imm16);
-                    halt_is_brk_ = (sop == sys_op_brk);
-                    advance_pc_on_resume_ = true;
-                    total_cycles_++;
-                    return CycleStatus::success;
-                }
-
-                const auto pc_plus_4 = add_address(pc_reg_.out(), 4);
-                if(sop == sys_op_msr_tpidr){
-                    commit_register(tpidr_el0_reg_, decoded_command.op1);
-                    commit_register(pc_reg_, pc_plus_4);
-                    total_cycles_++;
-                    return CycleStatus::success;
-                }
-
-                if(sop == sys_op_clrex){
-                    clear_exclusive();
-                    commit_register(pc_reg_, pc_plus_4);
-                    total_cycles_++;
-                    return CycleStatus::success;
-                }
-
-                if(sop == sys_op_svc){
-                    commit_register(pc_reg_, pc_plus_4);
-                    last_svc_imm_ = imm16;
-                    total_cycles_++;
-                    if(svc_handler_){
-                        svc_handler_(*this, imm16);
-                    }
-                    return CycleStatus::success;
-                }
+                return execute_system_instruction(decoded_command);
             }
 
             // 멀티사이클 명령어(곱셈/나눗셈)는 CU 내부 마이크로옵 FSM으로 진입하고 PC를 정지(stall)
@@ -500,9 +471,11 @@ namespace cu::arm64{
             write(bits_t<6>(reg_idx & 0x1F), bits_t<64>(val), 0x01, 0x00);
         }
 
-        inline bits_t<64> sp() const { return sp_reg_.out(); }
+        inline unsigned exception_level() const { return static_cast<unsigned>(pstate_mode_) >> 2; }
+
+        inline bits_t<64> sp() const { return active_sp().out(); }
         inline void set_sp(std::uint64_t val){
-            commit_register(sp_reg_, bits_t<64>(val));
+            commit_register(active_sp(), bits_t<64>(val));
         }
 
         inline bits_t<64> pc() const { return pc_reg_.out(); }
@@ -517,6 +490,30 @@ namespace cu::arm64{
         }
 
     private:
+        enum class PStateMode : std::uint8_t { el0t = 0, el1t = 4, el1h = 5 };
+
+        enum SystemRegister : std::uint16_t {
+            sysreg_spsr_el1   = 0x4200,
+            sysreg_elr_el1    = 0x4201,
+            sysreg_sp_el0     = 0x4208,
+            sysreg_spsel      = 0x4210,
+            sysreg_currentel  = 0x4212,
+            sysreg_esr_el1    = 0x4290,
+            sysreg_vbar_el1   = 0x4600,
+            sysreg_nzcv       = 0x5a10,
+            sysreg_daif       = 0x5a11,
+            sysreg_tpidr_el0  = 0x5e82,
+            sysreg_cntvct_el0 = 0x5f02
+        };
+
+        static constexpr std::uint32_t daif_mask = 0xfU << 6;
+        static constexpr std::uint32_t pstate_il = 1U << 20;
+        static constexpr std::uint32_t pstate_mode_mask = 0x1f;
+        static constexpr std::uint32_t nzcv_mask = 0xfU << 28;
+        static constexpr std::uint32_t esr_a64 = 1U << 25;
+        static constexpr std::uint32_t esr_illegal_state = 0x0eU << 26;
+        static constexpr std::uint32_t esr_svc = 0x15U << 26;
+
         struct pending_instruction_t {
             std::uint8_t active = 0;
             std::uint8_t sf = 0;
@@ -548,10 +545,18 @@ namespace cu::arm64{
         template <std::size_t Size>
         using Register = std::conditional_t<Direct, perf::Register<Size>, BitsRegister<Size>>;
         Register<64> generic_regs_[31];
-        Register<64> sp_reg_;
+        Register<64> sp_el0_reg_;
+        Register<64> sp_el1_reg_;
         Register<64> pc_reg_;
         Register<4> nzcv_reg_;
         Register<64> tpidr_el0_reg_;
+        PStateMode pstate_mode_ = PStateMode::el1h;
+        std::uint32_t daif_ = daif_mask;
+        bool illegal_execution_state_ = false;
+        std::uint64_t vbar_el1_ = 0;
+        std::uint64_t elr_el1_ = 0;
+        std::uint32_t spsr_el1_ = 0;
+        std::uint32_t esr_el1_ = 0;
         MemoryBus bus_;
         std::conditional_t<Direct, direct_op_state_t, micro_op_state_t> uop_;
         std::uint64_t total_cycles_ = 0;
@@ -581,6 +586,141 @@ namespace cu::arm64{
             } else {
                 return alu::algebra::adder<64>(base, bits_t<64>(offset), bits_t<3>(0)).first;
             }
+        }
+
+        Register<64>& active_sp(){
+            return pstate_mode_ == PStateMode::el1h ? sp_el1_reg_ : sp_el0_reg_;
+        }
+
+        const Register<64>& active_sp() const {
+            return pstate_mode_ == PStateMode::el1h ? sp_el1_reg_ : sp_el0_reg_;
+        }
+
+        void take_synchronous_exception(bits_t<64> return_pc, std::uint32_t syndrome){
+            // AArch64 동기 예외 벡터: 같은 EL의 SP0, 같은 EL의 SPx, 하위 EL 순서.
+            std::uint64_t offset = 0;
+            if(pstate_mode_ == PStateMode::el1h) offset = 0x200;
+            if(pstate_mode_ == PStateMode::el0t) offset = 0x400;
+
+            spsr_el1_ = static_cast<std::uint32_t>(nzcv_reg_.out().data << 28) | daif_
+                | (illegal_execution_state_ ? pstate_il : 0) | static_cast<std::uint8_t>(pstate_mode_);
+            elr_el1_ = return_pc.data;
+            esr_el1_ = syndrome;
+            pstate_mode_ = PStateMode::el1h;
+            daif_ = daif_mask;
+            illegal_execution_state_ = false;
+            commit_register(pc_reg_, add_address(bits_t<64>(vbar_el1_), offset));
+        }
+
+        void return_from_exception(){
+            const auto saved_mode = static_cast<PStateMode>(spsr_el1_ & pstate_mode_mask);
+            const bool valid_mode = saved_mode == PStateMode::el0t || saved_mode == PStateMode::el1t
+                || saved_mode == PStateMode::el1h;
+            if(valid_mode) pstate_mode_ = saved_mode;
+            illegal_execution_state_ = !valid_mode || (spsr_el1_ & pstate_il) != 0;
+            daif_ = spsr_el1_ & daif_mask;
+            set_nzcv(bits_t<4>(spsr_el1_ >> 28));
+            clear_exclusive();
+            commit_register(pc_reg_, bits_t<64>(elr_el1_));
+        }
+
+        bool can_access_system_register(SystemRegister reg, bool read) const {
+            if(reg == sysreg_nzcv || reg == sysreg_tpidr_el0) return true;
+            if(reg == sysreg_cntvct_el0) return read;
+            if(exception_level() == 0) return false;
+            if(reg == sysreg_sp_el0) return pstate_mode_ == PStateMode::el1h;
+            return reg != sysreg_currentel || read;
+        }
+
+        std::uint64_t read_system_register(SystemRegister reg) const {
+            switch(reg){
+            case sysreg_spsr_el1:   return spsr_el1_;
+            case sysreg_elr_el1:    return elr_el1_;
+            case sysreg_sp_el0:     return sp_el0_reg_.out().data;
+            case sysreg_spsel:      return pstate_mode_ == PStateMode::el1h;
+            case sysreg_currentel:  return exception_level() << 2;
+            case sysreg_esr_el1:    return esr_el1_;
+            case sysreg_vbar_el1:   return vbar_el1_;
+            case sysreg_nzcv:       return nzcv_reg_.out().data << 28;
+            case sysreg_daif:       return daif_;
+            case sysreg_tpidr_el0:  return tpidr_el0_reg_.out().data;
+            case sysreg_cntvct_el0: return total_cycles_;
+            }
+            return 0;
+        }
+
+        void write_system_register(SystemRegister reg, std::uint64_t value){
+            switch(reg){
+            case sysreg_spsr_el1:
+                spsr_el1_ = static_cast<std::uint32_t>(value) & (nzcv_mask | pstate_il | daif_mask | pstate_mode_mask);
+                break;
+            case sysreg_elr_el1:   elr_el1_ = value; break;
+            case sysreg_sp_el0:    commit_register(sp_el0_reg_, bits_t<64>(value)); break;
+            case sysreg_spsel:     pstate_mode_ = (value & 1) ? PStateMode::el1h : PStateMode::el1t; break;
+            case sysreg_esr_el1:   esr_el1_ = static_cast<std::uint32_t>(value); break;
+            case sysreg_vbar_el1:  vbar_el1_ = value & ~0x7ffULL; break;
+            case sysreg_nzcv:      set_nzcv(bits_t<4>(value >> 28)); break;
+            case sysreg_daif:      daif_ = static_cast<std::uint32_t>(value) & daif_mask; break;
+            case sysreg_tpidr_el0: set_tpidr_el0(value); break;
+            case sysreg_currentel:
+            case sysreg_cntvct_el0: break; // 읽기 전용
+            }
+        }
+
+        CycleStatus execute_system_instruction(const cu_result_t& decoded){
+            const auto operation = static_cast<std::uint8_t>(decoded.sys.ctrl.data >> sys_op_offset);
+            const auto operand = static_cast<std::uint16_t>(decoded.sys.imm16.data);
+            const auto pc = pc_reg_.out();
+            const auto next_pc = add_address(pc, 4);
+
+            switch(operation){
+            case sys_op_hlt:
+            case sys_op_brk:
+                halt(operand);
+                halt_is_brk_ = operation == sys_op_brk;
+                advance_pc_on_resume_ = true;
+                break;
+            case sys_op_svc:
+                last_svc_imm_ = operand;
+                if(svc_handler_){
+                    commit_register(pc_reg_, next_pc);
+                    ++total_cycles_;
+                    svc_handler_(*this, operand);
+                    return CycleStatus::success;
+                }
+                take_synchronous_exception(next_pc, esr_svc | esr_a64 | operand);
+                break;
+            case sys_op_eret:
+                if(exception_level() == 0) take_synchronous_exception(pc, esr_a64);
+                else return_from_exception();
+                break;
+            case sys_op_clrex:
+                clear_exclusive();
+                commit_register(pc_reg_, next_pc);
+                break;
+            case sys_op_mrs:
+            case sys_op_msr: {
+                const auto reg = static_cast<SystemRegister>(operand);
+                const bool read = operation == sys_op_mrs;
+                if(!can_access_system_register(reg, read)){
+                    take_synchronous_exception(pc, esr_a64);
+                    break;
+                }
+                if(read){
+                    const bits_t<5> rt(decoded.options.data >> opt_rd_offset);
+                    write_x(static_cast<std::uint8_t>(rt.data), read_system_register(reg));
+                } else {
+                    write_system_register(reg, decoded.op1.data);
+                }
+                commit_register(pc_reg_, next_pc);
+                break;
+            }
+            default:
+                return CycleStatus::unsupported_instruction;
+            }
+
+            ++total_cycles_;
+            return CycleStatus::success;
         }
 
         inline CycleStatus fetch_instruction(bits_t<32>& command) const {
@@ -1014,10 +1154,10 @@ namespace cu::arm64{
             bits_t<5> reg_idx(address.data);
             if constexpr (Direct) {
                 const auto value = reg_idx.data != 31 ? generic_regs_[reg_idx.data].out().data
-                    : (use_sp & 1) ? sp_reg_.out().data : 0;
+                    : (use_sp & 1) ? sp().data : 0;
                 return w ? static_cast<std::uint32_t>(value) : value;
             } else {
-                bits_t<64> sp_val = sp_reg_.out();
+                bits_t<64> sp_val = sp();
                 bits_t<64> register_outputs[31];
                 for(std::size_t r = 0; r < 31; r++){
                     register_outputs[r] = generic_regs_[r].out();
@@ -1053,7 +1193,7 @@ namespace cu::arm64{
                 if (!(load & 1)) return;
                 const bits_t<64> value(w ? static_cast<std::uint32_t>(data.data) : data.data);
                 if (reg_idx.data != 31) generic_regs_[reg_idx.data].store(value);
-                else if (use_sp & 1) sp_reg_.store(value);
+                else if (use_sp & 1) active_sp().store(value);
                 return;
             } else {
 
@@ -1070,7 +1210,7 @@ namespace cu::arm64{
                 }
 
                 std::uint8_t sp_en = enables.get_bit(31) & (use_sp & 0x01);
-                commit_register(sp_reg_, write_data, sp_en);
+                commit_register(active_sp(), write_data, sp_en);
             }
         }
 
@@ -1392,44 +1532,38 @@ namespace cu::arm64{
             res_clrex.options  = make_options(alu_add, zr_reg, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00);
             res_clrex.sys.ctrl = make_sys_ctrl(0x01, sys_op_clrex);
 
-            // 8) MRS / MSR (시스템 레지스터: NZCV, TPIDR_EL0, CNTVCT_EL0)
+            // 8) MRS / MSR (시스템 레지스터)
             //    bits[31:22] == 1101010100, bit20 == 1, L=bit21 (1=MRS, 0=MSR)
-            std::uint8_t is_sysreg = bits_equal<10>(bits_t<10>(command.data >> 22), 0b1101010100ULL) & command.get_bit(20);
-            std::uint8_t is_mrs_l  = command.get_bit(21);
-            bits_t<15> sysreg_id(command.data >> 5);
-            std::uint8_t is_reg_nzcv   = bits_equal<15>(sysreg_id, 0x5A10ULL); // NZCV (S3_3_C4_C2_0)
-            std::uint8_t is_reg_tpidr  = bits_equal<15>(sysreg_id, 0x5E82ULL); // TPIDR_EL0 (S3_3_C13_C0_2)
-            std::uint8_t is_reg_cntvct = bits_equal<15>(sysreg_id, 0x5F02ULL); // CNTVCT_EL0 (S3_3_C14_C0_2, RO)
-
-            std::uint8_t is_mrs = is_sysreg & is_mrs_l & (is_reg_nzcv | is_reg_tpidr | is_reg_cntvct);
-            std::uint8_t is_msr_nzcv  = is_sysreg & (!is_mrs_l) & is_reg_nzcv;
-            std::uint8_t is_msr_tpidr = is_sysreg & (!is_mrs_l) & is_reg_tpidr;
-
-            cu_result_t res_mrs;
-            if (!Direct || is_mrs) {
-                bits_t<64> nzcv_shifted(nzcv_reg_.out().data << 28);
-                bits_t<64> val = nzcv_shifted;
-                val = mux_bits<64>(val, tpidr_el0_reg_.out(), is_reg_tpidr);
-                val = mux_bits<64>(val, bits_t<64>(total_cycles_), is_reg_cntvct);
-                res_mrs.op1 = val;
-                res_mrs.op2 = bits_t<64>(0);
-                res_mrs.options = make_options(alu_add, bits_t<5>(command.data), 0x01, 0x00, 0x01, 0x00, 0x00, 0x00);
+            const std::uint8_t is_sysreg = bits_equal<10>(bits_t<10>(command.data >> 22), 0b1101010100ULL)
+                & command.get_bit(20);
+            const auto is_mrs = command.get_bit(21);
+            const bits_t<15> sysreg_id(command.data >> 5);
+            const std::uint8_t known_reg = bits_equal<15>(sysreg_id, sysreg_spsr_el1)
+                | bits_equal<15>(sysreg_id, sysreg_elr_el1)
+                | bits_equal<15>(sysreg_id, sysreg_sp_el0)
+                | bits_equal<15>(sysreg_id, sysreg_spsel)
+                | bits_equal<15>(sysreg_id, sysreg_currentel)
+                | bits_equal<15>(sysreg_id, sysreg_esr_el1)
+                | bits_equal<15>(sysreg_id, sysreg_vbar_el1)
+                | bits_equal<15>(sysreg_id, sysreg_nzcv)
+                | bits_equal<15>(sysreg_id, sysreg_daif)
+                | bits_equal<15>(sysreg_id, sysreg_tpidr_el0)
+                | (is_mrs & bits_equal<15>(sysreg_id, sysreg_cntvct_el0));
+            const std::uint8_t is_register_access = is_sysreg & known_reg;
+            cu_result_t res_sysreg;
+            if (!Direct || is_register_access) {
+                const bits_t<5> rt(command.data);
+                const auto operation = mux_bits<3>(bits_t<3>(sys_op_msr), bits_t<3>(sys_op_mrs), is_mrs);
+                if (!Direct || !is_mrs) res_sysreg.op1 = read1(bits_t<6>(rt.data));
+                res_sysreg.options = make_options(alu_add, rt, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00);
+                res_sysreg.sys.ctrl = make_sys_ctrl(0x01, static_cast<std::uint8_t>(operation.data));
+                res_sysreg.sys.imm16 = bits_t<16>(sysreg_id.data);
             }
 
-            cu_result_t res_msr_nzcv;
-            if (!Direct || is_msr_nzcv) {
-                bits_t<64> rt_val = read1(bits_t<6>(command.data & 0x1FULL), 0x00);
-                bits_t<5> nzcv_imm((rt_val.data >> 28) & 0xFULL);
-                // 기존 execute()의 direct_nzcv 경로(!reg_write & set_flags & rd_is_sp)를 그대로 재사용
-                res_msr_nzcv.options = make_options(alu_add, nzcv_imm, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00);
-            }
-
-            cu_result_t res_msr_tpidr;
-            if (!Direct || is_msr_tpidr) {
-                res_msr_tpidr.op1 = read1(bits_t<6>(command.data & 0x1FULL), 0x00);
-                res_msr_tpidr.options = make_options(alu_add, zr_reg, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00);
-                res_msr_tpidr.sys.ctrl = make_sys_ctrl(0x01, sys_op_msr_tpidr);
-            }
+            const auto is_eret = bits_equal<32>(command, 0xd69f03e0U);
+            cu_result_t res_eret;
+            res_eret.options = make_options(alu_add, zr_reg, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00);
+            res_eret.sys.ctrl = make_sys_ctrl(0x01, sys_op_eret);
 
             cu_result_t result = make_unsupported();
             result = mux_cu_result(result, res_b_bl,      is_b_bl);
@@ -1440,9 +1574,8 @@ namespace cu::arm64{
             result = mux_cu_result(result, res_exc,       is_exc);
             result = mux_cu_result(result, res_nop,       is_nop_sys);
             result = mux_cu_result(result, res_clrex,     is_clrex);
-            result = mux_cu_result(result, res_mrs,       is_mrs);
-            result = mux_cu_result(result, res_msr_nzcv,  is_msr_nzcv);
-            result = mux_cu_result(result, res_msr_tpidr, is_msr_tpidr);
+            result = mux_cu_result(result, res_sysreg,   is_register_access);
+            result = mux_cu_result(result, res_eret,     is_eret);
             return result;
         }
 
