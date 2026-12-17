@@ -20,6 +20,28 @@ def instructions(*words):
     return struct.pack(f"<{len(words)}I", *words)
 
 
+EL1_BOOT = instructions(
+    0xD2810000,  # MOV X0, #0x800
+    0xD518C000,  # MSR VBAR_EL1, X0
+)
+EL0_BOOT = EL1_BOOT + instructions(
+    0xD2800300,  # MOV X0, #0x18
+    0xD5184020,  # MSR ELR_EL1, X0
+    0xD518401F,  # MSR SPSR_EL1, XZR (EL0t)
+    ERET,
+)
+READ_ABORT_REGISTERS = instructions(
+    0xD5386002,  # MRS X2, FAR_EL1
+    0xD5385203,  # MRS X3, ESR_EL1
+    0xD5384024,  # MRS X4, ELR_EL1
+)
+SKIP_FAULTING_INSTRUCTION = instructions(
+    0x91001085,  # ADD X5, X4, #4
+    0xD5184025,  # MSR ELR_EL1, X5
+    ERET,
+)
+
+
 class CliTests(unittest.TestCase):
     executable = Path("arm64_cpu.exe" if os.name == "nt" else "arm64_cpu").resolve()
 
@@ -119,6 +141,92 @@ class CliTests(unittest.TestCase):
             "unaligned_ldaxr", instructions(MOV_X1_1, 0xC85FFC22),  # LDAXR X2, [X1]
             exit_code=1, stdout="Cycles=1 | Halted=no",
             stderr="PC=0x4: data address does not meet the instruction's alignment requirement",
+        )
+
+    def test_el0_data_abort_return_and_pl011_output(self):
+        program = EL0_BOOT + instructions(
+            0xD2800540,  # MOV X0, #42 (the load must leave this value untouched)
+            MOV_X1_RAM_END,
+            0xF8408420,  # LDR X0, [X1], #8
+            0xD2A12006,  # MOVZ X6, #0x900, LSL #16
+            0x52800E07,  # MOV W7, #0x70 (8-bit words, FIFO enabled)
+            0xB9002CC7,  # STR W7, [X6, #0x2c]
+            0x10000107,  # ADR X7, message (0x50)
+            0x384014E8,  # LDRB W8, [X7], #1
+            0x34000068,  # CBZ W8, 0x44
+            0xB90000C8,  # STR W8, [X6]
+            0x17FFFFFD,  # B 0x34
+            0x52806027,  # MOV W7, #0x301 (UARTEN and TXE)
+            0xB90030C7,  # STR W7, [X6, #0x30] (drain TX FIFO)
+            HLT_0,
+        ) + b"abort handled\n\0"
+        program = program.ljust(0xC00, b"\0") + READ_ABORT_REGISTERS + SKIP_FAULTING_INSTRUCTION
+        self.check_binary(
+            "el0_data_abort_pl011", program, args=("--system",),
+            stdout=(
+                "abort handled\n",
+                "X00 = 0x000000000000002a",  # no load result committed
+                "X01 = 0x0000000000010000",  # no post-index writeback
+                "X02 = 0x0000000000010000",  # FAR_EL1
+                "X03 = 0x0000000092000010",  # EL0 synchronous external Data Abort on a read
+                "X04 = 0x0000000000000020",  # ELR_EL1 points at the faulting load
+                "Halted=yes (code=0, HLT/SVC) | EL=0",
+            ),
+            trace_text=(
+                "PC=0x0020 | INSN=0xf8408420 | +1 cyc | EL=0 -> 1",
+                "PC=0x0c14 | INSN=0xd69f03e0 | +1 cyc | EL=1 -> 0",
+                "PC=0x0048 | INSN=0xb90030c7 | +1 cyc | EL=0",
+            ),
+        )
+
+    def test_guest_instruction_fetch_faults(self):
+        cases = (
+            ("el0_instruction_abort", 0, 0xD2C00021, 0x100000000, 0x82000010),
+            ("el1_instruction_abort", 1, MOV_X1_RAM_END, RAM_SIZE, 0x86000010),
+            ("el0_pc_alignment", 0, MOV_X1_1, 1, 0x8A000000),
+        )
+        for name, el, mov_address, address, syndrome in cases:
+            boot, vector = (EL0_BOOT, 0xC00) if el == 0 else (EL1_BOOT, 0xA00)
+            program = boot + instructions(mov_address, 0xD63F0020, HLT_0)  # BLR X1
+            program = program.ljust(vector, b"\0") + READ_ABORT_REGISTERS + instructions(
+                0xD518403E,  # MSR ELR_EL1, X30 (resume after BLR)
+                ERET,
+            )
+            transition = " -> 1" if el == 0 else ""
+            self.check_binary(
+                name, program, args=("--system",),
+                stdout=(
+                    f"X02 = 0x{address:016x}",
+                    f"X03 = 0x{syndrome:016x}",
+                    f"X04 = 0x{address:016x}",
+                    f"Halted=yes (code=0, HLT/SVC) | EL={el}",
+                ),
+                trace_text=(
+                    f"PC=0x{address:04x} | FETCH FAULT | +1 cyc | EL={el}{transition}",
+                    f"PC=0x{vector:04x} | INSN=0xd5386002",
+                ),
+            )
+
+    def test_el1_data_abort_syndromes(self):
+        handler = READ_ABORT_REGISTERS + SKIP_FAULTING_INSTRUCTION
+        pair_store = EL1_BOOT + instructions(
+            0xD29FFF01,  # MOV X1, #0xfff8 (last valid 8 bytes of RAM)
+            0xD2800540,  # MOV X0, #42
+            0xA9000020,  # STP X0, X0, [X1] (second element is outside RAM)
+            0xF9400026,  # LDR X6, [X1] (first element was not stored)
+            HLT_0,
+        )
+        self.check_binary(
+            "el1_pair_store_abort", pair_store.ljust(0xA00, b"\0") + handler, args=("--system",),
+            stdout=("X02 = 0x0000000000010000", "X03 = 0x0000000096000050",  # WnR set
+                    "X04 = 0x0000000000000010", "X06 = 0x0000000000000000",
+                    "Halted=yes (code=0, HLT/SVC) | EL=1"),
+        )
+        unaligned_load = EL1_BOOT + instructions(MOV_X1_1, 0xC85FFC22, HLT_0)  # LDAXR X2, [X1]
+        self.check_binary(
+            "el1_alignment_abort", unaligned_load.ljust(0xA00, b"\0") + handler, args=("--system",),
+            stdout=("X02 = 0x0000000000000001", "X03 = 0x0000000096000021",
+                    "X04 = 0x000000000000000c", "Halted=yes (code=0, HLT/SVC) | EL=1"),
         )
 
     def test_cycle_limits(self):
@@ -281,16 +389,15 @@ class CliTests(unittest.TestCase):
             )
 
     def test_privileged_instructions_trap_in_el0(self):
-        boot = instructions(
-            0xD2810000,  # MOV X0, #0x800
-            0xD518C000,  # MSR VBAR_EL1, X0
-            0xD2800300,  # MOV X0, #0x18
-            0xD5184020,  # MSR ELR_EL1, X0
-            0xD518401F,  # MSR SPSR_EL1, XZR (EL0t)
-            ERET,
+        cases = (
+            ("eret", ERET),
+            ("mrs_currentel", 0xD5384242),  # MRS X2, CurrentEL
+            ("msr_vbar", 0xD518C000),       # MSR VBAR_EL1, X0
+            ("mrs_far", 0xD5386002),        # MRS X2, FAR_EL1
+            ("msr_far", 0xD5186000),        # MSR FAR_EL1, X0
         )
-        for name, word in (("eret", ERET), ("mrs", 0xD5384242), ("msr", 0xD518C000)):
-            program = (boot + instructions(word, HLT_42)).ljust(0xC00, b"\0") + instructions(
+        for name, word in cases:
+            program = (EL0_BOOT + instructions(word, HLT_42)).ljust(0xC00, b"\0") + instructions(
                 0xD5385203,  # MRS X3, ESR_EL1
                 0xD5384024,  # MRS X4, ELR_EL1
                 HLT_0,
@@ -300,6 +407,16 @@ class CliTests(unittest.TestCase):
                 stdout=("X03 = 0x0000000002000000", "X04 = 0x0000000000000018",
                         "Halted=yes (code=0, HLT/SVC) | EL=1"),
             )
+
+    def test_far_el1_can_be_written_in_el1(self):
+        self.check_binary(
+            "write_far_el1", instructions(
+                0xD2C00021,  # MOVZ X1, #1, LSL #32
+                0xD5186001,  # MSR FAR_EL1, X1
+                0xD5386002,  # MRS X2, FAR_EL1
+                HLT_0,
+            ), args=("--system",), stdout="X02 = 0x0000000100000000",
+        )
 
     def test_illegal_exception_return(self):
         program = instructions(

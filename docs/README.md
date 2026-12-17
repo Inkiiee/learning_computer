@@ -80,7 +80,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -I . arm64_cpu.cpp -o arm64_cpu
    - 4바이트 배수 크기의 Little-Endian AArch64 flat 바이너리를 RAM `0x0000`에 적재하고 `SP_EL1 = RAM 크기 - 0x1000`으로 초기화한 뒤 `EL1h`에서 실행합니다.
    - 바이너리가 RAM 용량(65,536바이트)을 초과하면 파일 내용을 읽기 전에 거부합니다.
    - 프로세스 종료 코드는 게스트 정지(`HLT`, `BRK`, `SVC exit`)에 `0`, 파일 적재·실행 오류에 `1`, 사이클 한도 도달에 `2`입니다. 게스트 정지 코드는 레지스터 상태와 함께 출력합니다. `--max-cycles 0`은 사이클 한도를 해제합니다.
-   - `--system`을 사용하면 게스트의 `VBAR_EL1` 벡터로 `SVC`를 전달합니다. `--trace`는 명령마다 실행 EL을 표시하고 `SVC`·`ERET`으로 EL이 바뀌면 전환을 표시합니다.
+   - `--system`을 사용하면 `SVC`와 메모리 접근 예외를 게스트의 `VBAR_EL1` 벡터로 전달합니다. 기본 실행에서는 메모리 접근 실패를 CLI 오류로 보고합니다. `--trace`는 실행 EL과 예외 진입·복귀에 따른 EL 전환을 표시합니다.
    - 기본 실행에서 `SVC #0`은 호스트 데모 핸들러를 호출합니다. Linux AArch64와 같이 `X8`에 호출 번호를 두며, 아래 세 동작을 처리합니다.
      - `X8 = 1`은 프로젝트 전용 호출로, `X0`의 정수를 10진수와 16진수로 출력합니다.
      - `X8 = 64`는 `write` 번호를 사용합니다. RAM의 `X1` 주소부터 최대 `X2`바이트를 표준 출력으로 보내고, 출력한 바이트 수를 `X0`에 반환합니다. 입력 `X0`의 파일 디스크립터는 무시합니다.
@@ -145,6 +145,20 @@ make -C examples/pl011_printf el0 PICOLIBC_SOURCE="$work/picolibc-1.7.4" BUILD_D
 
 시작 코드는 `EL1h`에서 벡터와 `SP_EL0`를 설정하고 `ERET`으로 `EL0t`에 진입합니다. C `main()`이 `SVC #1`을 실행하면 EL1 핸들러가 `X0`에 `42`를 넣어 `ERET`합니다. 이어서 EL0의 Picolibc `printf()`가 PL011에 `value = 42`를 출력합니다. 종료 상태의 `EL=0`과 `--trace`로 예외 진입과 복귀를 확인할 수 있습니다.
 
+### EL0 Data Abort에서 복귀하고 PL011로 출력하기
+
+저장소 루트에서 LLVM 도구로 [어셈블리 예제](../examples/el0_abort/start.S)를 빌드합니다.
+
+```bash
+work=$(mktemp -d)
+llvm-mc-14 -triple=aarch64 -filetype=obj examples/el0_abort/start.S -o "$work/abort.o"
+llvm-objcopy-14 -O binary --only-section=.text "$work/abort.o" "$work/abort.bin"
+./arm64_cpu "$work/abort.bin" --system
+./arm64_cpu --perf "$work/abort.bin" --system
+```
+
+EL0의 `LDR`이 기본 RAM 바로 밖인 `0x10000`을 읽으면 EL1 핸들러가 `FAR_EL1`에서 주소를 확인합니다. 핸들러는 `ESR_EL1`과 `ELR_EL1`도 확인한 뒤 `ELR_EL1`을 다음 명령으로 옮겨 `ERET`합니다. EL0으로 돌아오면 PL011에서 `abort handled`를 출력하고, 마지막 상태에 `EL=0`이 표시됩니다.
+
 ## CLI 회귀 테스트
 
 저장소 루트에서 위의 명령으로 시뮬레이터를 빌드한 뒤, 실행 파일 경로를 테스트 스크립트에 전달합니다. 테스트에는 Python 3 표준 라이브러리만 사용합니다.
@@ -161,6 +175,6 @@ Linux
 python3 tests/test_cli.py ./arm64_cpu
 ```
 
-테스트는 임시 디렉터리에 AArch64 raw 바이너리를 생성해 두 백엔드에서 일반 모드와 `--trace` 모드로 각각 실행합니다. 종료 코드, 레지스터 상태, 멀티사이클 명령의 진행 상태, 64KiB 적재 경계와 PL011 송신을 검증합니다. 예외 테스트는 `SVC` 벡터 선택, `ERET` 복귀 상태, EL0 복귀 후 PL011 출력과 특권 명령 예외를 확인합니다. 내장 자가 테스트와 데모도 두 백엔드에서 실행합니다.
+테스트는 임시 디렉터리에 AArch64 raw 바이너리를 생성해 두 백엔드에서 일반 모드와 `--trace` 모드로 각각 실행합니다. 종료 코드, 레지스터 상태, 멀티사이클 명령의 진행 상태, 64KiB 적재 경계와 PL011 송신을 검증합니다. 예외 테스트는 `SVC` 벡터 선택, Instruction/Data Abort의 `FAR_EL1`·`ESR_EL1`·`ELR_EL1`, `ERET` 복귀 후 PL011 출력과 특권 명령 예외를 확인합니다. 내장 자가 테스트와 데모도 두 백엔드에서 실행합니다.
 
 [GitHub Actions 워크플로](../.github/workflows/cli-tests.yml)는 `main` 브랜치에 푸시하거나 `main`을 대상으로 하는 PR을 열고 갱신할 때 Windows/MSVC와 Linux/GCC에서 같은 테스트를 실행합니다. GitHub의 Actions 탭에서 수동 실행도 할 수 있습니다.

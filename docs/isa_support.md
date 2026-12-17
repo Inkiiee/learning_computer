@@ -43,7 +43,7 @@
 | Exception Generation | `HLT #imm16`, `BRK #imm16`, `SVC #imm16` | 1 | `HLT`/`BRK`는 시뮬레이터 정지, `SVC`는 EL1 벡터 진입 또는 등록된 호스트 콜백 실행 |
 | Exception Return | `ERET` | 1 | EL1에서 `ELR_EL1`과 `SPSR_EL1`로 복귀. AArch64 `EL0t`, `EL1t`, `EL1h` 지원 |
 | Hints & Barriers | `NOP`, `YIELD`, `WFE`, `WFI`, `SEV`, `SEVL`, `DSB`, `DMB`, `ISB`, `CLREX` | 1 | `CLREX`는 Exclusive 모니터 해제, 나머지는 단일 코어 NOP |
-| System Registers | `MRS`, `MSR` (`NZCV`, `TPIDR_EL0`, `CNTVCT_EL0`, `VBAR_EL1`, `ELR_EL1`, `SPSR_EL1`, `ESR_EL1`, `SP_EL0`, `CurrentEL`, `SPSel`, `DAIF`) | 1 | `CurrentEL`과 `CNTVCT_EL0`는 읽기 전용. `MSR`은 레지스터 형식을 지원 |
+| System Registers | `MRS`, `MSR` (`NZCV`, `TPIDR_EL0`, `CNTVCT_EL0`, `VBAR_EL1`, `ELR_EL1`, `SPSR_EL1`, `ESR_EL1`, `FAR_EL1`, `SP_EL0`, `CurrentEL`, `SPSel`, `DAIF`) | 1 | `CurrentEL`과 `CNTVCT_EL0`는 읽기 전용. `MSR`은 레지스터 형식을 지원 |
 
 ### 1.4 Loads & Stores (`bits[27] == 1, bits[25] == 0`)
 
@@ -66,8 +66,9 @@
 - 미지원·미정의 명령어 인코딩
 - 멀티사이클(`MUL`/`DIV`) 진행 중(`is_busy() == true`) 새 명령 발행 시도
 - `halted_ == true` 상태에서 실행 시도
-- 4바이트 비정렬 `PC` 또는 RAM 범위를 벗어난 `try_fetch()` / 메모리 Load·Store 접근
-- `LDAR`/`STLR`, `LDXR`/`STXR`/`LDXP`/`STXP`, `CAS`의 접근 크기 비정렬 주소
+- 기본 실행의 메모리 인출·접근 실패와 `PC` 또는 자연 정렬 요구 명령의 비정렬 주소
+
+`--system`은 실행 중 발생한 메모리 접근 실패와 정렬 오류를 EL1 동기 예외로 전달합니다. `try_fetch()`는 인출 가능 여부만 확인합니다.
 
 ---
 
@@ -76,4 +77,4 @@
 - **LSE Atomic 나머지**: `SWP`, `LDADD`, `LDCLR`, `LDEOR`, `LDSET`, `CASP`
 - **FP & SIMD (`bits[27:25] == 111`, Load/Store `bit 26 == 1`)**: `V0..V31`, 부동소수점·NEON 벡터 연산
 - **SVE / MTE / PAC**: 확장 명령어 영역
-- **특권 시스템**: EL2/EL3, MMU(`SCTLR_EL1`, `TTBR0/1_EL1`, `TLBI`), 메모리 접근 예외, 캐시 유지(`DC ZVA`), GIC/Timer
+- **특권 시스템**: EL2/EL3, MMU(`SCTLR_EL1`, `TTBR0/1_EL1`, `TLBI`), 페이지 변환·접근 권한 예외, 캐시 유지(`DC ZVA`), GIC/Timer

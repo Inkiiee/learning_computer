@@ -424,6 +424,7 @@ int run_binary_file(const std::string& path, bool trace, bool system, std::uint6
         std::cerr << "Failed to map PL011 UART.\n";
         return 1;
     }
+    cpu.set_memory_fault_exceptions(system);
     if (!system) install_default_svc(cpu);
     for (std::size_t i = 0; i < raw.size(); ++i) {
         cpu.ram().write8(i, raw[i]);
@@ -447,9 +448,10 @@ int run_binary_file(const std::string& path, bool trace, bool system, std::uint6
         }
         if (trace) {
             const std::uint64_t delta = cpu.total_cycles() - cyc_before;
-            std::cout << "  PC=0x" << std::hex << std::setw(4) << std::setfill('0') << pc_before
-                      << " | INSN=0x" << std::setw(8) << cycle.instruction.data
-                      << " | +" << std::dec << delta << " cyc";
+            std::cout << "  PC=0x" << std::hex << std::setw(4) << std::setfill('0') << pc_before;
+            if (cycle.instruction_fetched) std::cout << " | INSN=0x" << std::setw(8) << cycle.instruction.data;
+            else std::cout << " | FETCH FAULT";
+            std::cout << " | +" << std::dec << delta << " cyc";
             if (cpu.is_busy()) std::cout << " (in progress)";
             std::cout << " | EL=" << el_before;
             if (cpu.exception_level() != el_before) std::cout << " -> " << cpu.exception_level();

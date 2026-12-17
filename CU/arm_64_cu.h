@@ -133,6 +133,7 @@ namespace cu::arm64{
     struct CycleResult{
         CycleStatus status;
         bits_t<32> instruction;
+        bool instruction_fetched = false;
     };
 
     template <bool Direct>
@@ -242,27 +243,37 @@ namespace cu::arm64{
             const bits_t<64>   mem_addr   = mux_bits<64>(alu_result, decoded_command.op1, post_index);
             const std::size_t elem_bytes = std::size_t{1} << size_code.data;
             const auto access_bytes = elem_bytes * (is_pair ? 2 : 1);
+            const auto mem_addr2 = add_address(mem_addr, elem_bytes);
+            const bool data_write = is_store || is_cas;
             if(is_mem){
                 const auto access = is_store ? MemoryBus::Access::write : MemoryBus::Access::read;
-                const bool mapped = (is_excl || is_cas)
-                    ? bus_.contains_ram(mem_addr.data, access_bytes)
-                    : bus_.contains(mem_addr.data, access_bytes, access);
-                if(!mapped) return CycleStatus::data_out_of_bounds;
+                const auto contains_access = [&](std::size_t bytes) {
+                    return (is_excl || is_cas) ? bus_.contains_ram(mem_addr.data, bytes)
+                        : bus_.contains(mem_addr.data, bytes, access);
+                };
+                if(!contains_access(access_bytes)){
+                    // 쌍 접근의 첫 원소가 유효해도 전체 범위가 유효할 때만 실행한다.
+                    const auto fault_addr = is_pair && contains_access(elem_bytes) ? mem_addr2 : mem_addr;
+                    return handle_data_fault(CycleStatus::data_out_of_bounds, fault_addr.data, data_write);
+                }
                 if((is_excl || is_cas || is_ordered) && (mem_addr.data & (access_bytes - 1)) != 0){
-                    return CycleStatus::unaligned_data;
+                    return handle_data_fault(CycleStatus::unaligned_data, mem_addr.data, data_write);
                 }
             }
 
-            const auto mem_addr2 = add_address(mem_addr, elem_bytes);
             const auto size = static_cast<std::uint8_t>(size_code.data);
             const std::uint8_t do_load = is_mem & ((!is_store) | is_cas);
             bits_t<64> raw_load1, load_val1, load_val2;
             if (do_load) {
-                if (!bus_.try_read(mem_addr.data, size, raw_load1)) return CycleStatus::data_out_of_bounds;
+                if (!bus_.try_read(mem_addr.data, size, raw_load1)) {
+                    return handle_data_fault(CycleStatus::data_out_of_bounds, mem_addr.data, data_write);
+                }
                 load_val1 = extend_loaded_value(raw_load1, size_code, sign_ext);
                 if (is_pair) {
                     bits_t<64> raw_load2;
-                    if (!bus_.try_read(mem_addr2.data, size, raw_load2)) return CycleStatus::data_out_of_bounds;
+                    if (!bus_.try_read(mem_addr2.data, size, raw_load2)) {
+                        return handle_data_fault(CycleStatus::data_out_of_bounds, mem_addr2.data, data_write);
+                    }
                     load_val2 = extend_loaded_value(raw_load2, size_code, sign_ext);
                 }
             }
@@ -283,10 +294,10 @@ namespace cu::arm64{
             const std::uint8_t do_store = is_mem & ((is_store & ((!is_excl) | excl_store_ok)) | (is_cas & cas_match));
             if (do_store) {
                 if (!bus_.try_write(mem_addr.data, size, decoded_command.mem.store_val)) {
-                    return CycleStatus::data_out_of_bounds;
+                    return handle_data_fault(CycleStatus::data_out_of_bounds, mem_addr.data, true);
                 }
                 if (is_pair && !bus_.try_write(mem_addr2.data, size, decoded_command.mem.store_val2)) {
-                    return CycleStatus::data_out_of_bounds;
+                    return handle_data_fault(CycleStatus::data_out_of_bounds, mem_addr2.data, true);
                 }
             }
 
@@ -363,8 +374,8 @@ namespace cu::arm64{
             }
             bits_t<32> command;
             const auto status = fetch_instruction(command);
-            if(status != CycleStatus::success) return {status, {}};
-            return {execute_instruction(decode(command)), command};
+            if(status != CycleStatus::success) return {handle_fetch_fault(status), {}};
+            return {execute_instruction(decode(command)), command, true};
         }
 
         // 명령어 1개가 완전히 끝날 때까지 실행 (멀티사이클 명령어는 완료될 때까지 자동 사이클 진행)
@@ -391,8 +402,10 @@ namespace cu::arm64{
                 return decoded;
             }
             bits_t<32> command;
-            if(!try_fetch(command)) return make_unsupported();
-            return step(command);
+            const auto status = fetch_instruction(command);
+            if(status == CycleStatus::success) return step(command);
+            if(handle_fetch_fault(status) == CycleStatus::success) return {};
+            return make_unsupported();
         }
 
         // HLT/BRK/오류 또는 max_cycles(0이면 무제한)에 도달할 때까지 RAM에서 fetch하여 실행
@@ -426,6 +439,10 @@ namespace cu::arm64{
         }
         inline void set_svc_handler(SvcHandler handler){
             svc_handler_ = std::move(handler);
+        }
+
+        inline void set_memory_fault_exceptions(bool enabled){
+            memory_fault_exceptions_ = enabled;
         }
 
         inline bits_t<64> tpidr_el0() const { return tpidr_el0_reg_.out(); }
@@ -499,6 +516,7 @@ namespace cu::arm64{
             sysreg_spsel      = 0x4210,
             sysreg_currentel  = 0x4212,
             sysreg_esr_el1    = 0x4290,
+            sysreg_far_el1    = 0x4300,
             sysreg_vbar_el1   = 0x4600,
             sysreg_nzcv       = 0x5a10,
             sysreg_daif       = 0x5a11,
@@ -513,6 +531,13 @@ namespace cu::arm64{
         static constexpr std::uint32_t esr_a64 = 1U << 25;
         static constexpr std::uint32_t esr_illegal_state = 0x0eU << 26;
         static constexpr std::uint32_t esr_svc = 0x15U << 26;
+        static constexpr std::uint32_t esr_instruction_abort = 0x20U << 26;
+        static constexpr std::uint32_t esr_pc_alignment = 0x22U << 26;
+        static constexpr std::uint32_t esr_data_abort = 0x24U << 26;
+        static constexpr std::uint32_t esr_same_el = 1U << 26;
+        static constexpr std::uint32_t esr_write = 1U << 6;
+        static constexpr std::uint32_t fault_external_abort = 0x10U;
+        static constexpr std::uint32_t fault_alignment = 0x21U;
 
         struct pending_instruction_t {
             std::uint8_t active = 0;
@@ -555,8 +580,10 @@ namespace cu::arm64{
         bool illegal_execution_state_ = false;
         std::uint64_t vbar_el1_ = 0;
         std::uint64_t elr_el1_ = 0;
+        std::uint64_t far_el1_ = 0;
         std::uint32_t spsr_el1_ = 0;
         std::uint32_t esr_el1_ = 0;
+        bool memory_fault_exceptions_ = false;
         MemoryBus bus_;
         std::conditional_t<Direct, direct_op_state_t, micro_op_state_t> uop_;
         std::uint64_t total_cycles_ = 0;
@@ -612,6 +639,27 @@ namespace cu::arm64{
             commit_register(pc_reg_, add_address(bits_t<64>(vbar_el1_), offset));
         }
 
+        CycleStatus take_memory_exception(std::uint64_t address, std::uint32_t syndrome){
+            far_el1_ = address;
+            take_synchronous_exception(pc_reg_.out(), esr_a64 | syndrome);
+            ++total_cycles_;
+            return CycleStatus::success;
+        }
+
+        CycleStatus handle_fetch_fault(CycleStatus status){
+            if(!memory_fault_exceptions_) return status;
+            const auto syndrome = status == CycleStatus::unaligned_pc ? esr_pc_alignment
+                : esr_instruction_abort | (exception_level() == 1 ? esr_same_el : 0) | fault_external_abort;
+            return take_memory_exception(pc_reg_.out().data, syndrome);
+        }
+
+        CycleStatus handle_data_fault(CycleStatus status, std::uint64_t address, bool write){
+            if(!memory_fault_exceptions_) return status;
+            const auto fault = status == CycleStatus::unaligned_data ? fault_alignment : fault_external_abort;
+            const auto same_el = exception_level() == 1 ? esr_same_el : 0;
+            return take_memory_exception(address, esr_data_abort | same_el | (write ? esr_write : 0) | fault);
+        }
+
         void return_from_exception(){
             const auto saved_mode = static_cast<PStateMode>(spsr_el1_ & pstate_mode_mask);
             const bool valid_mode = saved_mode == PStateMode::el0t || saved_mode == PStateMode::el1t
@@ -640,6 +688,7 @@ namespace cu::arm64{
             case sysreg_spsel:      return pstate_mode_ == PStateMode::el1h;
             case sysreg_currentel:  return exception_level() << 2;
             case sysreg_esr_el1:    return esr_el1_;
+            case sysreg_far_el1:    return far_el1_;
             case sysreg_vbar_el1:   return vbar_el1_;
             case sysreg_nzcv:       return nzcv_reg_.out().data << 28;
             case sysreg_daif:       return daif_;
@@ -658,6 +707,7 @@ namespace cu::arm64{
             case sysreg_sp_el0:    commit_register(sp_el0_reg_, bits_t<64>(value)); break;
             case sysreg_spsel:     pstate_mode_ = (value & 1) ? PStateMode::el1h : PStateMode::el1t; break;
             case sysreg_esr_el1:   esr_el1_ = static_cast<std::uint32_t>(value); break;
+            case sysreg_far_el1:   far_el1_ = value; break;
             case sysreg_vbar_el1:  vbar_el1_ = value & ~0x7ffULL; break;
             case sysreg_nzcv:      set_nzcv(bits_t<4>(value >> 28)); break;
             case sysreg_daif:      daif_ = static_cast<std::uint32_t>(value) & daif_mask; break;
@@ -1544,6 +1594,7 @@ namespace cu::arm64{
                 | bits_equal<15>(sysreg_id, sysreg_spsel)
                 | bits_equal<15>(sysreg_id, sysreg_currentel)
                 | bits_equal<15>(sysreg_id, sysreg_esr_el1)
+                | bits_equal<15>(sysreg_id, sysreg_far_el1)
                 | bits_equal<15>(sysreg_id, sysreg_vbar_el1)
                 | bits_equal<15>(sysreg_id, sysreg_nzcv)
                 | bits_equal<15>(sysreg_id, sysreg_daif)

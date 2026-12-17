@@ -106,7 +106,7 @@ ARMv8-A A64 최상위 인코딩(`bits[28:25]`)에 따라 6개 디코더 결과�
 
 ### 5.4 실행 인터페이스 및 Exclusive 모니터
 - `step_cycle()`: 정확히 **1클록** 진행(멀티사이클 진행 중이면 마이크로옵 1회 수행, 새 명령 fetch 안 함).
-- `step_cycle_result()`: 1클록 진행 결과로 정지와 인출·디코드·데이터 접근 오류를 구분합니다. 새 명령을 인출한 경우에는 그 기계어도 반환합니다.
+- `step_cycle_result()`: 1클록 진행 결과로 정지와 인출·디코드·데이터 접근 오류를 구분합니다. `instruction_fetched`가 참이면 인출한 기계어도 반환합니다. 게스트 예외 진입도 1클록을 소비합니다.
 - `step()`: 명령어 **1개가 완전히 끝날 때까지** 실행.
 - `run(max_cycles)`: `HLT`/`BRK`/오류 또는 최대 사이클 도달까지 RAM에서 `try_fetch()`하며 실행.
 - `HLT`/`BRK` 정지 시 `PC`는 해당 명령어에 머물며, `resume()` 호출 시 기본적으로 다음 명령(`PC + 4`)에서 재개합니다. 정지 중 `set_pc()`를 호출하면 지정한 주소에서 재개합니다.
@@ -120,7 +120,11 @@ ARMv8-A A64 최상위 인코딩(`bits[28:25]`)에 따라 6개 디코더 결과�
 
 CPU는 `EL1h`에서 시작합니다. `EL1h`는 `SP_EL1`을 사용하고 `EL0t`와 `EL1t`는 `SP_EL0`을 사용합니다. 게스트 `SVC`는 `PC + 4`를 `ELR_EL1`에, 모드·`NZCV`·`DAIF`를 `SPSR_EL1`에, 예외 클래스와 즉시값을 `ESR_EL1`에 저장합니다. 이어 `EL1h`로 전환하고 `DAIF`를 마스킹합니다. 동기 벡터는 진입 전 모드에 따라 `VBAR_EL1 + 0x000`(`EL1t`), `+0x200`(`EL1h`), `+0x400`(`EL0t`)을 사용합니다. `ERET`은 저장된 실행 상태와 주소를 복구합니다. [Arm AArch64 예외 모델](https://documentation-service.arm.com/static/67ac57fb091bfc3e0a9479cc#page=35)
 
-EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령 예외를 발생시킵니다. 두 EL은 같은 물리 주소 공간을 사용하므로 EL0 예제도 PL011 MMIO에 직접 접근합니다. IRQ와 명령·데이터 접근 예외는 향후 MMU와 장치 작업에서 다룹니다.
+EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령 예외를 발생시킵니다. 두 EL은 같은 물리 주소 공간을 사용하므로 EL0 예제도 PL011 MMIO에 직접 접근합니다.
+
+`--system`에서 물리 버스 접근 실패는 동기 External Abort로 보고합니다. 명령 인출 실패의 예외 클래스는 하위 EL에서 `0x20`, 동일 EL에서 `0x21`입니다. 데이터 접근 실패로 인한 Abort는 각각 `0x24`, `0x25`이며 `ESR_EL1.WnR`로 읽기와 쓰기를 구분합니다. 기존 데이터 정렬 검사는 Data Abort의 정렬 오류 코드를 사용하며, 비정렬 `PC`는 별도 PC Alignment 예외(`0x22`)가 됩니다. [Arm ESR_EL1 명세](https://support.arm.com/documentation/ddi0601/2024-06/AArch64-Registers/ESR-EL1--Exception-Syndrome-Register--EL1-)
+
+게스트 메모리 예외에서 `FAR_EL1`은 실패한 접근 주소이고 `ELR_EL1`은 실패한 명령의 주소입니다. 핸들러는 원인을 해결해 다시 실행하거나 `ELR_EL1`을 바꿔 복귀할 수 있습니다. 쌍 접근은 전체 주소 범위를 검사한 뒤 실행하며, 첫 원소가 유효하고 둘째 원소에서 실패하면 둘째 원소의 주소를 기록합니다. C++ API는 `set_memory_fault_exceptions(true)`로 게스트 예외를 활성화합니다. [Arm FAR_EL1 명세](https://support.arm.com/documentation/102670/0300/AArch64-registers/AArch64-register-descriptions/AArch64-Generic-System-control-register-description/FAR-EL1--Fault-Address-Register--EL1-)
 
 ---
 

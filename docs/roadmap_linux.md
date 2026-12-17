@@ -37,10 +37,10 @@ OS 커널 실행에 필요한 특권 모델과 가상 메모리를 추가하는 
 
 1. **예외 레벨(EL0 / EL1) 및 예외 처리**
    - `VBAR_EL1`, `ELR_EL1`, `SPSR_EL1`, `ESR_EL1`, `SP_EL0`, `SP_EL1` 기반 스택 선택과 `SVC`·`ERET` 경로를 구현했습니다. EL0에서 PL011로 출력하는 예제가 있습니다.
-   - 다음 단계는 `FAR_EL1` 및 명령·데이터 접근 예외와 IRQ 처리입니다.
+   - 물리 버스의 명령 인출·데이터 접근 실패를 EL1에 전달하고 `FAR_EL1`에 주소를 기록합니다. `examples/el0_abort/`는 EL0 복귀 후 PL011 출력을 검증합니다. IRQ 처리는 타이머와 함께 추가합니다.
 2. **MMU (4KB 페이지, 4단계 페이지 테이블 워크)**
    - `SCTLR_EL1`, `TCR_EL1`, `TTBR0_EL1`, `TTBR1_EL1`, `MAIR_EL1`, `TLBI`.
-   - Instruction/Data Abort 예외 발생 → 커널 Page Fault 핸들러 연동.
+   - 주소 변환 및 접근 권한 위반을 기존 Instruction/Data Abort 경로에 연결해 커널 Page Fault 핸들러에서 처리합니다.
 3. **타이머 + 인터럽트 컨트롤러**
    - ARM Generic Timer (`CNTFRQ_EL0`, `CNTVCT_EL0`, `CNTV_CTL_EL0`, `CNTV_CVAL_EL0`, `CNTV_TVAL_EL0`).
    - GICv2 (`GICD` / `GICC` MMIO)로 타이머·UART IRQ 전달.
