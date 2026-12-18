@@ -37,6 +37,8 @@
 │   └── memory_bus.h               # 물리 주소를 RAM 또는 MMIO 장치로 전달
 ├── devices/
 │   └── pl011.h                    # PL011 UART의 폴링 송신 모델
+├── mmu/
+│   └── stage1.h                   # EL0·EL1 4KiB 주소 변환과 접근 권한 검사
 ├── CU/
 │   └── arm_64_cu.h               # ARM64 Control Unit (Fetch/Decode/Execute, 멀티사이클 FSM, 시스템·원자 연산)
 ├── perf/
@@ -159,6 +161,20 @@ llvm-objcopy-14 -O binary --only-section=.text "$work/abort.o" "$work/abort.bin"
 
 EL0의 `LDR`이 기본 RAM 바로 밖인 `0x10000`을 읽으면 EL1 핸들러가 `FAR_EL1`에서 주소를 확인합니다. 핸들러는 `ESR_EL1`과 `ELR_EL1`도 확인한 뒤 `ELR_EL1`을 다음 명령으로 옮겨 `ERET`합니다. EL0으로 돌아오면 PL011에서 `abort handled`를 출력하고, 마지막 상태에 `EL=0`이 표시됩니다.
 
+### MMU를 켜고 가상 주소로 PL011 접근하기
+
+저장소 루트에서 LLVM 도구로 [MMU 어셈블리 예제](../examples/el0_mmu/start.S)를 빌드합니다.
+
+```bash
+work=$(mktemp -d)
+llvm-mc-14 -triple=aarch64 -filetype=obj examples/el0_mmu/start.S -o "$work/mmu.o"
+llvm-objcopy-14 -O binary --only-section=.text "$work/mmu.o" "$work/mmu.bin"
+./arm64_cpu "$work/mmu.bin" --system
+./arm64_cpu --perf "$work/mmu.bin" --system
+```
+
+EL1 시작 코드가 4KiB 페이지 테이블을 만들고, PL011 물리 주소 `0x09000000`을 EL0에서 쓸 수 있는 가상 주소 `0x00400000`에 매핑합니다. EL0이 미매핑 주소 `0x00401000`을 읽으면 EL1 핸들러가 `FAR_EL1 = 0x00401000`과 `ESR_EL1 = 0x92000007`(레벨 3 변환 실패)을 확인합니다. `ERET`으로 돌아온 EL0이 PL011의 가상 주소에 써서 `mmu ok`를 출력합니다.
+
 ## CLI 회귀 테스트
 
 저장소 루트에서 위의 명령으로 시뮬레이터를 빌드한 뒤, 실행 파일 경로를 테스트 스크립트에 전달합니다. 테스트에는 Python 3 표준 라이브러리만 사용합니다.
@@ -175,6 +191,6 @@ Linux
 python3 tests/test_cli.py ./arm64_cpu
 ```
 
-테스트는 임시 디렉터리에 AArch64 raw 바이너리를 생성해 두 백엔드에서 일반 모드와 `--trace` 모드로 각각 실행합니다. 종료 코드, 레지스터 상태, 멀티사이클 명령의 진행 상태, 64KiB 적재 경계와 PL011 송신을 검증합니다. 예외 테스트는 `SVC` 벡터 선택, Instruction/Data Abort의 `FAR_EL1`·`ESR_EL1`·`ELR_EL1`, `ERET` 복귀 후 PL011 출력과 특권 명령 예외를 확인합니다. 내장 자가 테스트와 데모도 두 백엔드에서 실행합니다.
+테스트는 임시 디렉터리에 AArch64 raw 바이너리를 생성해 두 백엔드에서 일반 모드와 `--trace` 모드로 각각 실행합니다. 종료 코드, 레지스터 상태, 멀티사이클 명령의 진행 상태, 64KiB 적재 경계와 PL011 송신을 검증합니다. 예외 테스트는 `SVC` 벡터 선택, Instruction/Data Abort의 상태 레지스터와 `ERET` 복귀를 확인합니다. MMU 테스트는 가상 PL011 주소, 변환·권한 예외, 페이지 경계를 넘는 접근과 상위 주소 영역의 명령 인출을 확인합니다. 내장 자가 테스트와 데모도 두 백엔드에서 실행합니다.
 
 [GitHub Actions 워크플로](../.github/workflows/cli-tests.yml)는 `main` 브랜치에 푸시하거나 `main`을 대상으로 하는 PR을 열고 갱신할 때 Windows/MSVC와 Linux/GCC에서 같은 테스트를 실행합니다. GitHub의 Actions 탭에서 수동 실행도 할 수 있습니다.

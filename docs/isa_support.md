@@ -44,6 +44,7 @@
 | Exception Return | `ERET` | 1 | EL1에서 `ELR_EL1`과 `SPSR_EL1`로 복귀. AArch64 `EL0t`, `EL1t`, `EL1h` 지원 |
 | Hints & Barriers | `NOP`, `YIELD`, `WFE`, `WFI`, `SEV`, `SEVL`, `DSB`, `DMB`, `ISB`, `CLREX` | 1 | `CLREX`는 Exclusive 모니터 해제, 나머지는 단일 코어 NOP |
 | System Registers | `MRS`, `MSR` (`NZCV`, `TPIDR_EL0`, `CNTVCT_EL0`, `VBAR_EL1`, `ELR_EL1`, `SPSR_EL1`, `ESR_EL1`, `FAR_EL1`, `SP_EL0`, `CurrentEL`, `SPSel`, `DAIF`) | 1 | `CurrentEL`과 `CNTVCT_EL0`는 읽기 전용. `MSR`은 레지스터 형식을 지원 |
+| MMU Registers | `MRS`, `MSR` (`SCTLR_EL1`, `TCR_EL1`, `TTBR0_EL1`, `TTBR1_EL1`, `MAIR_EL1`) | 1 | EL0·EL1의 4KiB 1단계 주소 변환 |
 
 ### 1.4 Loads & Stores (`bits[27] == 1, bits[25] == 0`)
 
@@ -77,4 +78,4 @@
 - **LSE Atomic 나머지**: `SWP`, `LDADD`, `LDCLR`, `LDEOR`, `LDSET`, `CASP`
 - **FP & SIMD (`bits[27:25] == 111`, Load/Store `bit 26 == 1`)**: `V0..V31`, 부동소수점·NEON 벡터 연산
 - **SVE / MTE / PAC**: 확장 명령어 영역
-- **특권 시스템**: EL2/EL3, MMU(`SCTLR_EL1`, `TTBR0/1_EL1`, `TLBI`), 페이지 변환·접근 권한 예외, 캐시 유지(`DC ZVA`), GIC/Timer
+- **특권 시스템**: EL2/EL3, 2단계 주소 변환, TLB 및 `TLBI`, 캐시 유지(`DC ZVA`), GIC/Timer

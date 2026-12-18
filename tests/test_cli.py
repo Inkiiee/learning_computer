@@ -40,6 +40,32 @@ SKIP_FAULTING_INSTRUCTION = instructions(
     0xD5184025,  # MSR ELR_EL1, X5
     ERET,
 )
+MMU_SETUP = instructions(
+    0xD2880000,  # MOV X0, #0x4000
+    0xD5182000,  # MSR TTBR0_EL1, X0
+    0xD2800200,  # MOV X0, #16 (48-bit VAs, 4 KiB TTBR0 granule)
+    0xD5182040,  # MSR TCR_EL1, X0
+    0xD2801FE0,  # MOV X0, #0xff (MAIR attr0 Normal, attr1 Device)
+    0xD518A200,  # MSR MAIR_EL1, X0
+    0xD2800020,  # MOV X0, #1
+    0xD5181000,  # MSR SCTLR_EL1, X0
+)
+MMU_EL0_BOOT = EL1_BOOT + MMU_SETUP + instructions(
+    0x10000080,  # ADR X0, user entry (0x38)
+    0xD5184020,  # MSR ELR_EL1, X0
+    0xD518401F,  # MSR SPSR_EL1, XZR
+    ERET,
+)
+MMU_ARGS = ("--system", "--max-cycles", "256")
+
+
+def with_page_tables(program, entries):
+    image = bytearray(program.ljust(0x9000, b"\0"))
+    tables = {0x4000: 0x5003, 0x5000: 0x6003, 0x6000: 0x7003, 0x7000: 0x4C3}
+    tables.update(entries)
+    for address, descriptor in tables.items():
+        struct.pack_into("<Q", image, address, descriptor)
+    return image
 
 
 class CliTests(unittest.TestCase):
@@ -227,6 +253,120 @@ class CliTests(unittest.TestCase):
             "el1_alignment_abort", unaligned_load.ljust(0xA00, b"\0") + handler, args=("--system",),
             stdout=("X02 = 0x0000000000000001", "X03 = 0x0000000096000021",
                     "X04 = 0x000000000000000c", "Halted=yes (code=0, HLT/SVC) | EL=1"),
+        )
+
+    def test_mmu_virtual_pl011_and_translation_fault(self):
+        program = MMU_EL0_BOOT + instructions(
+            0xD2A00806,  # MOVZ X6, #0x40, LSL #16 (UART virtual base)
+            0x914004C1,  # ADD X1, X6, #1, LSL #12 (unmapped VA)
+            0xF9400020,  # LDR X0, [X1]
+            0x52800E07,  # MOV W7, #0x70 (8-bit words, FIFO enabled)
+            0xB9002CC7,  # STR W7, [X6, #0x2c]
+            0x10000107,  # ADR X7, message (0x6c)
+            0x384014E8,  # LDRB W8, [X7], #1
+            0x34000068,  # CBZ W8, 0x60
+            0xB90000C8,  # STR W8, [X6]
+            0x17FFFFFD,  # B 0x50
+            0x52806027,  # MOV W7, #0x301 (UARTEN and TXE)
+            0xB90030C7,  # STR W7, [X6, #0x30]
+            HLT_0,
+        ) + b"mmu ok\n\0"
+        program = program.ljust(0xC00, b"\0") + READ_ABORT_REGISTERS + SKIP_FAULTING_INSTRUCTION
+        program = with_page_tables(program, {
+            0x6010: 0x8003,               # L2 entry for VA 0x00400000
+            0x8000: 0x0060000009000447,   # EL0/EL1 RW Device page at PA 0x09000000
+        })
+        self.check_binary(
+            "mmu_pl011", program, args=MMU_ARGS,
+            stdout=("mmu ok\n", "X02 = 0x0000000000401000", "X03 = 0x0000000092000007",
+                    "X04 = 0x0000000000000040", "Halted=yes (code=0, HLT/SVC) | EL=0"),
+            trace_text=("PC=0x0040 | INSN=0xf9400020 | +1 cyc | EL=0 -> 1",
+                        "PC=0x0c14 | INSN=0xd69f03e0 | +1 cyc | EL=1 -> 0",
+                        "PC=0x0064 | INSN=0xb90030c7 | +1 cyc | EL=0"),
+        )
+
+    def test_mmu_data_fault_codes(self):
+        cases = (
+            ("read_only", 0xF900003F, 0x94C3, 0x9200004F),  # STR XZR, [X1]
+            ("access_flag_clear", 0xF9400020, 0x9043, 0x9200000B),
+            ("privileged_only", 0xF9400020, 0x9403, 0x9200000F),
+            ("unmapped_physical", 0xF9400020, 0x22000443, 0x92000010),
+        )
+        for name, word, descriptor, syndrome in cases:
+            program = MMU_EL0_BOOT + instructions(0xD2820001, word, HLT_0)  # MOV X1, #0x1000
+            program = program.ljust(0xC00, b"\0") + READ_ABORT_REGISTERS + SKIP_FAULTING_INSTRUCTION
+            self.check_binary(
+                f"mmu_{name}", with_page_tables(program, {0x7008: descriptor}), args=MMU_ARGS,
+                stdout=("X02 = 0x0000000000001000", f"X03 = 0x{syndrome:016x}",
+                        "X04 = 0x000000000000003c", "Halted=yes (code=0, HLT/SVC) | EL=0"),
+            )
+
+    def test_mmu_cross_page_data_access(self):
+        boot = EL1_BOOT + MMU_SETUP + instructions(
+            0xD283FF81,  # MOV X1, #0x1ffc
+            0xD2E24682,  # MOVZ X2, #0x1234, LSL #48
+            0xF28ACF02,  # MOVK X2, #0x5678
+            0xF9000022,  # STR X2, [X1] (crosses from page 1 into page 2)
+        )
+        self.check_binary(
+            "mmu_split_access", with_page_tables(boot + instructions(
+                0xF9400027,  # LDR X7, [X1] (reload the complete value)
+                0x91001026,  # ADD X6, X1, #4
+                0xB94000C8,  # LDR W8, [X6] (reload separately from page 2)
+                HLT_0,
+            ), {0x7008: 0x9443, 0x7010: 0xB443}), args=MMU_ARGS,
+            stdout=("X07 = 0x1234000000005678", "X08 = 0x0000000012340000",
+                    "Halted=yes (code=0, HLT/SVC) | EL=1"),
+        )
+        partial = boot + instructions(0xB9400027, HLT_0)  # LDR W7, [X1] (first page)
+        partial = partial.ljust(0xA00, b"\0") + READ_ABORT_REGISTERS + SKIP_FAULTING_INSTRUCTION
+        self.check_binary(
+            "mmu_split_store_fault", with_page_tables(partial, {0x7008: 0x9443}), args=MMU_ARGS,
+            stdout=("X02 = 0x0000000000002000", "X03 = 0x0000000096000047",
+                    "X07 = 0x0000000000000000", "Halted=yes (code=0, HLT/SVC) | EL=1"),
+        )
+
+    def test_mmu_ttbr1_instruction_fetch(self):
+        program = EL1_BOOT + MMU_SETUP + instructions(
+            0xD2860000,  # MOV X0, #0x3000
+            0xD5182020,  # MSR TTBR1_EL1, X0
+            0xD2800200,  # MOV X0, #16
+            0xF2B00200,  # MOVK X0, #0x8010, LSL #16 (4 KiB TTBR1 granule, T1SZ=16)
+            0xD5182040,  # MSR TCR_EL1, X0
+            0xD2FFFFE1,  # MOVZ X1, #0xffff, LSL #48
+            0x91400821,  # ADD X1, X1, #2, LSL #12
+            BR_X1,
+        )
+        code = instructions(0xD2800540, HLT_0)  # MOV X0, #42
+        program = program.ljust(0x2000, b"\0") + code
+        for name, entries in (
+            ("page", {0x3000: 0x5003, 0x7010: 0x24C3}),
+            ("block", {0x3000: 0x1003, 0x1000: 0x481}),  # 1 GiB block rooted at PA 0
+        ):
+            self.check_binary(
+                f"mmu_ttbr1_{name}", with_page_tables(program, entries), args=MMU_ARGS,
+                stdout=("X00 = 0x000000000000002a", "PC  = 0xffff000000002004",
+                        "Halted=yes (code=0, HLT/SVC) | EL=1"),
+                trace_text="PC=0xffff000000002000 | INSN=0xd2800540",
+            )
+
+    def test_mmu_el0_instruction_permissions(self):
+        program = MMU_EL0_BOOT + instructions(0xD2820001, 0xD63F0020, HLT_0)  # MOV X1, #0x1000; BLR X1
+        handler = READ_ABORT_REGISTERS + instructions(0xD518403E, ERET)  # MSR ELR_EL1, X30; ERET
+        program = (program.ljust(0xC00, b"\0") + handler).ljust(0x2000, b"\0") + instructions(
+            0xD2800540,  # MOV X0, #42
+            0xD65F03C0,  # RET
+        )
+        self.check_binary(
+            "mmu_el0_execute_only", with_page_tables(program, {0x7008: 0x2483}), args=MMU_ARGS,
+            stdout=("X00 = 0x000000000000002a", "Halted=yes (code=0, HLT/SVC) | EL=0"),
+            trace_text="PC=0x1000 | INSN=0xd2800540 | +1 cyc | EL=0",
+        )
+        self.check_binary(
+            "mmu_uxn_fault", with_page_tables(program, {0x7008: (1 << 54) | 0x2483}), args=MMU_ARGS,
+            stdout=("X02 = 0x0000000000001000", "X03 = 0x000000008200000f", "X04 = 0x0000000000001000",
+                    "Halted=yes (code=0, HLT/SVC) | EL=0"),
+            trace_text="PC=0x1000 | FETCH FAULT | +1 cyc | EL=0 -> 1",
         )
 
     def test_cycle_limits(self):

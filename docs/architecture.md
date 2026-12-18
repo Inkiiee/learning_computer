@@ -120,7 +120,7 @@ ARMv8-A A64 최상위 인코딩(`bits[28:25]`)에 따라 6개 디코더 결과�
 
 CPU는 `EL1h`에서 시작합니다. `EL1h`는 `SP_EL1`을 사용하고 `EL0t`와 `EL1t`는 `SP_EL0`을 사용합니다. 게스트 `SVC`는 `PC + 4`를 `ELR_EL1`에, 모드·`NZCV`·`DAIF`를 `SPSR_EL1`에, 예외 클래스와 즉시값을 `ESR_EL1`에 저장합니다. 이어 `EL1h`로 전환하고 `DAIF`를 마스킹합니다. 동기 벡터는 진입 전 모드에 따라 `VBAR_EL1 + 0x000`(`EL1t`), `+0x200`(`EL1h`), `+0x400`(`EL0t`)을 사용합니다. `ERET`은 저장된 실행 상태와 주소를 복구합니다. [Arm AArch64 예외 모델](https://documentation-service.arm.com/static/67ac57fb091bfc3e0a9479cc#page=35)
 
-EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령 예외를 발생시킵니다. 두 EL은 같은 물리 주소 공간을 사용하므로 EL0 예제도 PL011 MMIO에 직접 접근합니다.
+EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령 예외를 발생시킵니다. MMU를 끈 상태에서는 두 EL이 같은 물리 주소 공간을 사용합니다.
 
 `--system`에서 물리 버스 접근 실패는 동기 External Abort로 보고합니다. 명령 인출 실패의 예외 클래스는 하위 EL에서 `0x20`, 동일 EL에서 `0x21`입니다. 데이터 접근 실패로 인한 Abort는 각각 `0x24`, `0x25`이며 `ESR_EL1.WnR`로 읽기와 쓰기를 구분합니다. 기존 데이터 정렬 검사는 Data Abort의 정렬 오류 코드를 사용하며, 비정렬 `PC`는 별도 PC Alignment 예외(`0x22`)가 됩니다. [Arm ESR_EL1 명세](https://support.arm.com/documentation/ddi0601/2024-06/AArch64-Registers/ESR-EL1--Exception-Syndrome-Register--EL1-)
 
@@ -134,3 +134,9 @@ EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령
 - `cpu.bus().map_mmio(base, bytes, read, write)`로 장치를 연결합니다. 읽기·쓰기 함수는 장치 시작 주소 기준 오프셋과 바이트 수를 받습니다. 겹치는 구간 등록과 구간 경계를 넘는 접근은 오류로 처리합니다.
 - 명령어 인출은 4바이트로 정렬된 RAM 주소를 사용합니다. Exclusive 명령과 `CAS`도 RAM에서 처리합니다. 일반 Load·Store는 RAM과 MMIO에 접근할 수 있으며, 두 레지스터를 읽거나 쓰는 명령은 전체 범위가 같은 구간에 속해야 합니다.
 - `LDAR`/`STLR`, `LDXR`/`STXR`, `LDXP`/`STXP`, `CAS`는 접근 크기에 맞는 자연 정렬을 검사합니다.
+
+### 6.1 EL0·EL1 1단계 MMU
+
+`SCTLR_EL1.M`을 켜면 CU가 명령 인출과 데이터 접근의 가상 주소를 `mmu::Stage1`에 전달합니다. MMU는 `TCR_EL1`과 `TTBR0_EL1`·`TTBR1_EL1`에 따라 물리 RAM에서 테이블을 읽습니다. 4KiB granule, 최대 48비트 주소, 4KiB 페이지와 레벨 1·2 블록을 지원합니다. 리틀 엔디언 디스크립터의 AF·AP·PXN·UXN 및 상위 테이블 권한을 검사하고 `MAIR_EL1`로 Device 메모리 속성을 구분합니다. [Arm 주소 변환 가이드](https://support.arm.com/documentation/101811/0104/Translation-granule)
+
+변환된 물리 주소는 기존 `MemoryBus`로 전달됩니다. 변환이나 접근 권한 검사에 실패하면 `FAR_EL1`에 가상 주소를 기록하고 `ESR_EL1`에 예외 종류와 테이블 레벨을 기록합니다. 페이지 경계를 넘는 데이터 접근은 두 주소 범위를 먼저 확인하며, 둘째 페이지에서 실패하면 해당 페이지의 가상 주소를 기록합니다. 현재 모델은 매번 테이블을 읽고, 게스트가 AF를 설정하는 1단계 변환을 지원합니다. [Arm 예외 상태 레지스터 명세](https://support.arm.com/documentation/ddi0601/2024-06/AArch64-Registers/ESR-EL1--Exception-Syndrome-Register--EL1-)
