@@ -3,9 +3,11 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <new>
 #include <string>
 #include <vector>
 
+#include "boot/arm64_linux.h"
 #include "CU/arm_64_cu.h"
 #include "devices/pl011.h"
 #include "perf/arm64_cpu.h"
@@ -392,33 +394,8 @@ void print_execution_error(const CycleResult& cycle, std::uint64_t pc) {
 }
 
 template <typename Cpu>
-int run_binary_file(const std::string& path, bool trace, bool system, std::uint64_t max_cycles) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file) {
-        std::cerr << "Failed to open binary file: " << path << "\n";
-        return 1;
-    }
-
-    const std::streamsize byte_len = file.tellg();
-    if (byte_len > static_cast<std::streamsize>(Ram::default_size)) {
-        std::cerr << "Binary is too large for RAM (" << byte_len << " bytes, maximum "
-                  << Ram::default_size << " bytes).\n";
-        return 1;
-    }
-    if (byte_len <= 0 || (byte_len % 4) != 0) {
-        std::cerr << "Binary size must be a positive multiple of 4 bytes.\n";
-        return 1;
-    }
-    file.seekg(0, std::ios::beg);
-
-    std::vector<std::uint8_t> raw(static_cast<std::size_t>(byte_len));
-    if (!file.read(reinterpret_cast<char*>(raw.data()), byte_len)) {
-        std::cerr << "Failed to read binary file.\n";
-        return 1;
-    }
-
+int run_guest(Cpu& cpu, bool trace, bool system, std::uint64_t max_cycles) {
     devices::Pl011 uart([](std::uint8_t byte) { std::cout.put(static_cast<char>(byte)).flush(); });
-    Cpu cpu;
     if (!cpu.bus().map_mmio(
             pl011_base, devices::Pl011::address_space_size,
             [&](std::uint64_t offset, std::size_t bytes) { return uart.read(offset, bytes); },
@@ -446,12 +423,6 @@ int run_binary_file(const std::string& path, bool trace, bool system, std::uint6
     } else {
         install_default_svc(cpu);
     }
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-        cpu.ram().write8(i, raw[i]);
-    }
-    cpu.set_pc(0x0000);
-    cpu.set_sp(cpu.ram().size() - 0x1000);
-
     const auto has_budget = [&] { return max_cycles == 0 || cpu.total_cycles() < max_cycles; };
     while (!cpu.is_halted() && has_budget()) {
         const std::uint64_t pc_before = trace ? cpu.pc().data : 0;
@@ -490,29 +461,112 @@ int run_binary_file(const std::string& path, bool trace, bool system, std::uint6
 }
 
 template <typename Cpu>
-int run_cli(int argc, char* argv[]) {
-    if (argc >= 2) {
-        std::string bin_path = argv[1];
-        bool trace = false;
-        bool system = false;
-        std::uint64_t max_cycles = 1000000;
-        for (int i = 2; i < argc; ++i) {
-            std::string arg = argv[i];
-            if (arg == "--trace") {
-                trace = true;
-            } else if (arg == "--system") {
-                system = true;
-            } else if (arg == "--max-cycles" && i + 1 < argc) {
-                max_cycles = std::strtoull(argv[++i], nullptr, 10);
-            }
-        }
-        return run_binary_file<Cpu>(bin_path, trace, system, max_cycles);
+int run_binary_file(const std::string& path, bool trace, bool system, std::uint64_t max_cycles) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) {
+        std::cerr << "Failed to open binary file: " << path << "\n";
+        return 1;
     }
 
-    run_self_tests<Cpu>();
-    run_recursive_sum_demo<Cpu>();
-    run_mul_div_trace_demo<Cpu>();
-    return 0;
+    const std::streamsize byte_len = file.tellg();
+    if (byte_len > static_cast<std::streamsize>(Ram::default_size)) {
+        std::cerr << "Binary is too large for RAM (" << byte_len << " bytes, maximum "
+                  << Ram::default_size << " bytes).\n";
+        return 1;
+    }
+    if (byte_len <= 0 || (byte_len % 4) != 0) {
+        std::cerr << "Binary size must be a positive multiple of 4 bytes.\n";
+        return 1;
+    }
+    file.seekg(0, std::ios::beg);
+
+    std::vector<std::uint8_t> raw(static_cast<std::size_t>(byte_len));
+    if (!file.read(reinterpret_cast<char*>(raw.data()), byte_len)) {
+        std::cerr << "Failed to read binary file.\n";
+        return 1;
+    }
+
+    Cpu cpu;
+    if (!cpu.ram().load_bytes(0, raw.data(), raw.size())) {
+        std::cerr << "Failed to load binary into RAM.\n";
+        return 1;
+    }
+    cpu.set_pc(0);
+    cpu.set_sp(cpu.ram().size() - 0x1000);
+    return run_guest(cpu, trace, system, max_cycles);
+}
+
+template <typename Cpu>
+int run_linux_image(const std::string& image_path, const std::string& dtb_path,
+                    bool trace, std::uint64_t max_cycles) {
+    using BootImage = boot::Arm64LinuxImage;
+    BootImage image;
+    std::string error;
+    if (!image.open(image_path, dtb_path, error)) {
+        std::cerr << error << '\n';
+        return 1;
+    }
+
+    try {
+        Cpu cpu(BootImage::ram_size, BootImage::ram_base);
+        if (!image.load_into(cpu.ram(), error)) {
+            std::cerr << error << '\n';
+            return 1;
+        }
+        cpu.set_pc(image.entry());
+        cpu.write_x(0, BootImage::dtb_address);
+        std::cout << "Linux boot | RAM=1 GiB at 0x" << std::hex << BootImage::ram_base
+                  << " | Image=0x" << image.entry() << " | DTB=0x" << BootImage::dtb_address << std::dec << '\n';
+        return run_guest(cpu, trace, true, max_cycles);
+    } catch (const std::bad_alloc&) {
+        std::cerr << "Not enough host memory for Linux boot with 1 GiB of guest RAM.\n";
+        return 1;
+    }
+}
+
+template <typename Cpu>
+int run_cli(int argc, char* argv[]) {
+    if (argc < 2) {
+        run_self_tests<Cpu>();
+        run_recursive_sum_demo<Cpu>();
+        run_mul_div_trace_demo<Cpu>();
+        return 0;
+    }
+
+    const bool linux_boot = std::string(argv[1]) == "--linux";
+    if (linux_boot && argc < 3) {
+        std::cerr << "Usage: arm64_cpu [--perf] --linux Image --dtb file.dtb [--trace] [--max-cycles N]\n";
+        return 1;
+    }
+
+    const int path_arg = linux_boot ? 2 : 1;
+    std::string dtb_path;
+    bool trace = false;
+    bool system = false;
+    std::uint64_t max_cycles = 1000000;
+    for (int i = path_arg + 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--trace") {
+            trace = true;
+        } else if (arg == "--system") {
+            system = true;
+        } else if (arg == "--max-cycles" && i + 1 < argc) {
+            max_cycles = std::strtoull(argv[++i], nullptr, 10);
+        } else if (linux_boot && arg == "--dtb" && i + 1 < argc) {
+            dtb_path = argv[++i];
+        } else if (linux_boot) {
+            std::cerr << "Invalid Linux boot argument: " << arg << '\n';
+            return 1;
+        }
+    }
+    if (linux_boot) {
+        if (dtb_path.empty()) {
+            std::cerr << "Linux boot requires --dtb file.dtb.\n";
+            return 1;
+        }
+        return run_linux_image<Cpu>(argv[path_arg], dtb_path, trace, max_cycles);
+    }
+    return run_binary_file<Cpu>(argv[path_arg], trace, system, max_cycles);
 }
 
 } // namespace

@@ -63,6 +63,12 @@ namespace storage::memory{
         inline void write32(std::uint64_t addr, std::uint32_t val) { write(addr, bits_t<64>(val), 2, 1); }
         inline void write64(std::uint64_t addr, std::uint64_t val) { write(addr, bits_t<64>(val), 3, 1); }
 
+        inline bool load_bytes(std::uint64_t addr, const std::uint8_t* bytes, std::size_t count){
+            if(!contains(addr, count) || (count != 0 && bytes == nullptr)) return false;
+            if(count != 0) std::copy_n(bytes, count, mem_.data() + static_cast<std::size_t>(addr));
+            return true;
+        }
+
         // 모든 명령어가 RAM에 들어갈 때만 적재한다.
         inline bool load_program(std::uint64_t base_addr, const std::uint32_t* instructions, std::size_t count){
             constexpr std::size_t instruction_bytes = 4;

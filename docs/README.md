@@ -19,6 +19,8 @@
 ```text
 .
 ├── arm64_cpu.cpp                 # 진입점: 내장 ISA 자가 테스트, 데모 2종, raw .bin CLI 실행기
+├── boot/
+│   └── arm64_linux.h              # ARM64 Image와 DTB 검증 및 적재
 ├── common/
 │   ├── common_types.h            # bits_t<SIZE> (1..64비트 자동 마스킹), NZCV 오프셋
 │   └── common_functions.h        # mux / mux4..64, dmux / dmux4..64 조합 회로
@@ -191,6 +193,26 @@ llvm-objcopy-14 -O binary --only-section=.text "$work/irq.o" "$work/irq.bin"
 
 시작 코드는 PL011과 GICv2를 가상 주소에 매핑하고 가상 타이머를 설정한 뒤 EL0으로 진입합니다. 타이머가 만료되면 GIC가 PPI 27을 전달합니다. EL1에서 `GICC_IAR`을 읽어 인터럽트 번호를 확인하고, 타이머를 끈 뒤 `GICC_EOIR`에 씁니다. `ERET`으로 돌아온 EL0이 PL011에 `timer irq ok`를 출력합니다.
 
+### 실제 ARM64 리눅스 커널 진입
+
+리눅스 실행 모드는 물리 주소 `0x40000000`부터 1GiB RAM을 제공합니다. 압축을 푼 리틀 엔디언 ARM64 `Image`의 헤더에 따라 진입 주소를 정하고, DTB는 RAM 마지막 2MiB 구간인 `0x7fe00000`에 둡니다. CPU는 EL1에서 인터럽트를 마스킹하고 MMU를 끈 상태로 시작합니다. `X0`에는 DTB 물리 주소가 들어가고 `X1`부터 `X3`까지는 0입니다. [Linux ARM64 부팅 규약](https://docs.kernel.org/arch/arm64/booting.html)
+
+저장소 루트에서 Debian ARM64 netboot 커널과 이 프로젝트의 [보드 DTS](../examples/linux_boot/board.dts)를 사용해 재현할 수 있습니다. `dtc`는 Linux 또는 WSL의 `device-tree-compiler` 패키지에 있습니다.
+
+```bash
+work=$(mktemp -d)
+base=https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images
+curl -fsSL "$base/netboot/debian-installer/arm64/linux" -o "$work/Image"
+curl -fsSL "$base/SHA256SUMS" -o "$work/SHA256SUMS"
+awk '$2 == "./netboot/debian-installer/arm64/linux" {print $1 "  Image"}' \
+  "$work/SHA256SUMS" > "$work/Image.sha256"
+(cd "$work" && sha256sum -c Image.sha256)
+dtc -I dts -O dtb -o "$work/board.dtb" examples/linux_boot/board.dts
+./arm64_cpu --perf --linux "$work/Image" --dtb "$work/board.dtb" --trace --max-cycles 100000
+```
+
+검증에 사용한 Debian `6.12.117+deb13-arm64`의 Image SHA-256은 `0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65`입니다. 이 커널은 물리 주소 `0x40000000`에서 시작했고, 23사이클 뒤 `PC=0x40036a2c`(`Image+0x36a2c`)에서 첫 미지원 명령 `0xd53b0023`을 만났습니다. LLVM으로 역어셈블한 결과는 `MRS X3, CTR_EL0`이며, 커널이 부팅 인자를 보존한 메모리 범위에 대해 캐시 유지 작업을 시작하는 지점입니다. [Linux 부팅 인자 보존 코드](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/kernel/head.S)
+
 ## CLI 회귀 테스트
 
 저장소 루트에서 위의 명령으로 시뮬레이터를 빌드한 뒤, 실행 파일 경로를 테스트 스크립트에 전달합니다. 테스트에는 Python 3 표준 라이브러리만 사용합니다.
@@ -208,5 +230,7 @@ python3 tests/test_cli.py ./arm64_cpu
 ```
 
 테스트는 임시 디렉터리에 AArch64 raw 바이너리를 생성해 두 백엔드에서 일반 모드와 `--trace` 모드로 각각 실행합니다. 종료 코드, 레지스터 상태, 멀티사이클 명령의 진행 상태, 64KiB 적재 경계와 PL011 송신을 검증합니다. 예외 테스트는 `SVC` 벡터 선택, Instruction/Data Abort의 상태 레지스터와 `ERET` 복귀를 확인합니다. MMU 검증에는 가상 PL011 접근, 변환·권한 예외, 페이지 경계 접근, 상위 주소 영역의 명령 인출과 가상 타이머 IRQ가 포함됩니다. 타이머 마스크와 CPU IRQ 마스크도 각각 검증합니다.
+
+리눅스 로더 테스트는 작은 `Image`와 DTB를 생성해 진입 주소, EL1 상태, DTB 포인터와 잘못된 헤더의 거부를 검증합니다.
 
 [GitHub Actions 워크플로](../.github/workflows/cli-tests.yml)는 `main` 브랜치에 푸시하거나 `main`을 대상으로 하는 PR을 열고 갱신할 때 Windows/MSVC와 Linux/GCC에서 같은 테스트를 실행합니다. GitHub의 Actions 탭에서 수동 실행도 할 수 있습니다.

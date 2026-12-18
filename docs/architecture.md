@@ -148,3 +148,9 @@ EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령
 `--system`은 `GICD`를 물리 주소 `0x08000000`에, `GICC`를 `0x08010000`에 연결합니다. 현재 모델은 단일 코어의 레벨 방식 PPI·SPI, 한 IRQ 그룹, 인터럽트 활성화, 우선순위와 마스크, `IAR`·`EOIR`을 지원합니다. 타이머 핸들러는 타이머 신호를 해제한 뒤 `EOIR`에 쓰는 방식으로 인터럽트를 마칩니다. [Arm GICv2 명세](https://support.arm.com/documentation/ihi0048/b/Interrupt-Handling-and-Prioritization/General-handling-of-interrupts)
 
 CPU는 명령 사이에 `PSTATE.I`와 GIC의 IRQ 출력을 확인합니다. `EL1h`에서는 `VBAR_EL1 + 0x280`, EL0 AArch64에서는 `VBAR_EL1 + 0x480`을 사용합니다. `ELR_EL1`에는 다음 인출 주소를 저장하므로 `ERET` 뒤에 그 명령부터 실행합니다. 이 모델에서 `WFI`는 기존 힌트 동작을 사용하며, 예제는 EL0 루프에서 타이머 IRQ를 기다립니다. [Arm AArch64 예외 모델](https://documentation-service.arm.com/static/63a065c41d698c4dc521cb1c#page=34)
+
+### 6.3 리눅스 부팅용 메모리 배치
+
+`--linux`는 `0x40000000`에서 시작하는 1GiB RAM과 시스템 MMIO를 사용합니다. 로더는 2MiB로 정렬된 RAM 시작 주소에 `Image`의 `text_offset`을 더해 진입 주소를 정하고, `image_size`와 파일 크기 중 큰 값이 DTB 구간과 겹치지 않는지 검사합니다. 구형 헤더의 `image_size=0`은 `0x80000` 오프셋으로 처리합니다. [Linux ARM64 Image 배치 규약](https://docs.kernel.org/arch/arm64/booting.html)
+
+DTB는 `0x7fe00000`에 배치합니다. 헤더의 매직, 전체 크기, 버전 호환성, 각 블록의 범위를 확인한 뒤 파일을 RAM에 복사합니다. `PC`는 Image 진입 주소로, `X0`는 DTB 주소로 설정합니다. 초기 상태는 `EL1h`, `X1`~`X3` 0, MMU 해제, `DAIF` 마스킹입니다. [DTB 바이너리 형식](https://devicetree-specification.readthedocs.io/en/stable/flattened-format.html)

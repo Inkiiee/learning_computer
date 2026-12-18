@@ -77,6 +77,20 @@ def with_page_tables(program, entries):
     return image
 
 
+def linux_image(*words, text_offset=0x200000, image_size=0x2000, flags=2, magic=0x644D5241):
+    header = struct.pack(
+        "<II6QII", 0x14000010, 0xD503201F, text_offset, image_size, flags, 0, 0, 0, magic, 0,
+    )  # B Image+0x40; NOP; ARM64 Image metadata
+    return header + instructions(*words)
+
+
+def minimal_dtb():
+    reserve_map = bytes(16)
+    tree = struct.pack(">4I", 1, 0, 2, 9)  # BEGIN_NODE, empty root name, END_NODE, END
+    header = struct.pack(">10I", 0xD00DFEED, 72, 56, 72, 40, 17, 16, 0, 0, len(tree))
+    return header + reserve_map + tree
+
+
 class CliTests(unittest.TestCase):
     executable = Path("arm64_cpu.exe" if os.name == "nt" else "arm64_cpu").resolve()
 
@@ -91,14 +105,14 @@ class CliTests(unittest.TestCase):
         )
 
     def check_binary(
-        self, name, program, *, args=(), exit_code=0, stdout="", stderr="", trace_text=""
+        self, name, program, *, prefix=(), args=(), exit_code=0, stdout="", stderr="", trace_text=""
     ):
         binary = self.directory / f"{name}.bin"
         if program is not None:
             binary.write_bytes(program)
 
         for trace in (False, True):
-            cli_args = [str(binary), *args]
+            cli_args = [*prefix, str(binary), *args]
             if trace:
                 cli_args.append("--trace")
             gate = self.run_cli(*cli_args)
@@ -727,6 +741,63 @@ class CliTests(unittest.TestCase):
         self.check_binary(
             "exceeds_ram", halt + bytes(RAM_SIZE), exit_code=1,
             stderr="Binary is too large for RAM (65540 bytes, maximum 65536 bytes).",
+        )
+
+    def test_linux_image_dtb_and_el1_entry(self):
+        dtb_path = self.directory / "board.dtb"
+        dtb_path.write_bytes(minimal_dtb())
+        image = linux_image(
+            0xB9400004,  # LDR W4, [X0] (DTB magic as a little-endian load)
+            0xD53B4225,  # MRS X5, DAIF
+            0xD5381006,  # MRS X6, SCTLR_EL1
+            0xD5384247,  # MRS X7, CurrentEL
+            HLT_42,
+        )
+        self.check_binary(
+            "linux_entry", image, prefix=("--linux",), args=("--dtb", str(dtb_path)),
+            stdout=("RAM=1 GiB at 0x40000000 | Image=0x40200000 | DTB=0x7fe00000",
+                    "X00 = 0x000000007fe00000", "X01 = 0x0000000000000000", "X02 = 0x0000000000000000",
+                    "X03 = 0x0000000000000000", "X04 = 0x00000000edfe0dd0", "X05 = 0x00000000000003c0",
+                    "X06 = 0x0000000000000000", "X07 = 0x0000000000000004",
+                    "Halted=yes (code=42, HLT/SVC) | EL=1"),
+            trace_text="PC=0x40200000 | INSN=0x14000010 | +1 cyc | EL=1",
+        )
+
+    def test_linux_rejects_invalid_image_headers(self):
+        path = self.directory / "board.dtb"
+        path.write_bytes(minimal_dtb())
+        for name, image, error in (
+            ("truncated", b"\0" * 4, "ARM64 Image header is truncated."),
+            ("magic", linux_image(HLT_0, magic=0), "Invalid ARM64 Image magic"),
+            ("big_endian", linux_image(HLT_0, flags=1), "ARM64 Image must be little-endian."),
+            ("unaligned", linux_image(HLT_0, text_offset=3), "ARM64 Image entry is not 4-byte aligned."),
+            ("overlap", linux_image(HLT_0, image_size=1 << 30), "ARM64 Image does not fit in boot RAM before the DTB region."),
+        ):
+            self.check_binary(
+                f"linux_image_{name}", image, prefix=("--linux",), args=("--dtb", str(path)),
+                exit_code=1, stderr=error,
+            )
+
+    def test_linux_rejects_invalid_dtb_headers(self):
+        image = linux_image(HLT_0)
+        path = self.directory / "board.dtb"
+        oversized = bytearray(minimal_dtb())
+        struct.pack_into(">I", oversized, 4, (2 << 20) + 8)
+        bad_layout = bytearray(minimal_dtb())
+        struct.pack_into(">I", bad_layout, 8, 52)  # Structure overlaps the reservation map.
+        for name, dtb, error in (
+            ("magic", bytes(40), "Invalid DTB magic."),
+            ("truncated", minimal_dtb()[:-1], "DTB total size is invalid"),
+            ("oversized", oversized, "DTB total size is invalid"),
+            ("layout", bad_layout, "Invalid or unsupported DTB header layout"),
+        ):
+            path.write_bytes(dtb)
+            self.check_binary(
+                f"linux_dtb_{name}", image, prefix=("--linux",), args=("--dtb", str(path)),
+                exit_code=1, stderr=error,
+            )
+        self.check_binary(
+            "linux_dtb_missing", image, prefix=("--linux",), exit_code=1, stderr="Linux boot requires --dtb file.dtb.",
         )
 
     def test_invalid_files(self):

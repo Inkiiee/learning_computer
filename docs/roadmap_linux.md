@@ -53,10 +53,11 @@ Phase 3 위에 리눅스 커널 전용 요구 사항과 실행 속도 문제를 
 
 1. **CPU ID 및 캐시 시스템 레지스터**
    - `MIDR_EL1`, `MPIDR_EL1`, `CTR_EL0`, `DCZID_EL0`, `CLIDR_EL1`, `CSSELR_EL1`, `CCSIDR_EL1`, `ID_AA64*` 레지스터 구현.
+   - 실제 Debian 커널의 첫 미지원 명령은 `MRS X3, CTR_EL0`입니다. 초기 부팅 트레이스는 `docs/README.md`의 리눅스 커널 진입 절에서 재현할 수 있습니다.
    - `DC ZVA` (캐시라인 0 채우기) 구현, `DC CIVAC`/`IC IALLU` NOP 처리.
 2. **AArch64 리눅스 부트 프로토콜 + DTB + initramfs**
-   - RAM에 커널 `Image`, DTB(RAM·CPU·GIC·Timer·PL011 UART·`bootargs`·initramfs 위치 기술), initramfs(cpio) 적재.
-   - 진입 상태: `X0 = DTB 물리 주소`, `X1 = X2 = X3 = 0`, `EL1`, MMU OFF, `DAIF` 마스킹.
+   - 1GiB RAM에 커널 `Image`와 DTB를 적재하고, 정해진 레지스터 상태로 EL1에서 실행하는 `--linux` 경로를 구현했습니다.
+   - initramfs(cpio)를 RAM에 적재하고 DTB의 `/chosen`에 위치를 전달하는 경로를 추가합니다.
 3. **유저랜드 FP/SIMD 대응**
    - 최소 스칼라 FP(`V0..V31`, `FMOV`/`FADD`/`FMUL`/`FCMP`/`LDR D`/`STR D`) 구현 또는 soft-float BusyBox 사용.
 4. **직접 정수 연산 백엔드로 부팅 성능 검증**
