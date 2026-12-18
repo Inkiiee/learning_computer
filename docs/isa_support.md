@@ -44,6 +44,7 @@
 | Exception Return | `ERET` | 1 | EL1에서 `ELR_EL1`과 `SPSR_EL1`로 복귀. AArch64 `EL0t`, `EL1t`, `EL1h` 지원 |
 | Hints & Barriers | `NOP`, `YIELD`, `WFE`, `WFI`, `SEV`, `SEVL`, `DSB`, `DMB`, `ISB`, `CLREX` | 1 | `CLREX`는 Exclusive 모니터 해제, 나머지는 단일 코어 NOP |
 | System Registers | `MRS`, `MSR` (`NZCV`, `TPIDR_EL0`, `CNTVCT_EL0`, `VBAR_EL1`, `ELR_EL1`, `SPSR_EL1`, `ESR_EL1`, `FAR_EL1`, `SP_EL0`, `CurrentEL`, `SPSel`, `DAIF`) | 1 | `CurrentEL`과 `CNTVCT_EL0`는 읽기 전용. `MSR`은 레지스터 형식을 지원 |
+| Cache Type | `MRS Xt, CTR_EL0` | 1 | 명령·데이터 캐시 라인을 각각 64바이트로 보고. EL0 읽기는 `SCTLR_EL1.UCT`로 제어 |
 | Interrupt Masks | `MSR DAIFSet, #imm`, `MSR DAIFClr, #imm` | 1 | 지정한 `PSTATE.DAIF` 비트를 설정하거나 해제 |
 | Generic Timer Registers | `MRS`, `MSR` (`CNTFRQ_EL0`, `CNTKCTL_EL1`, `CNTV_TVAL_EL0`, `CNTV_CTL_EL0`, `CNTV_CVAL_EL0`) | 1 | 가상 타이머와 EL0 카운터·타이머 접근 제어 |
 | MMU Registers | `MRS`, `MSR` (`SCTLR_EL1`, `TCR_EL1`, `TTBR0_EL1`, `TTBR1_EL1`, `MAIR_EL1`) | 1 | EL0·EL1의 4KiB 1단계 주소 변환 |

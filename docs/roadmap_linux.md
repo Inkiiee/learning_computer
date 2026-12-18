@@ -52,8 +52,8 @@ OS 커널 실행에 필요한 특권 모델과 가상 메모리를 추가하는 
 Phase 3 위에 리눅스 커널 전용 요구 사항과 실행 속도 문제를 해결하는 단계입니다.
 
 1. **CPU ID 및 캐시 시스템 레지스터**
-   - `MIDR_EL1`, `MPIDR_EL1`, `CTR_EL0`, `DCZID_EL0`, `CLIDR_EL1`, `CSSELR_EL1`, `CCSIDR_EL1`, `ID_AA64*` 레지스터 구현.
-   - 실제 Debian 커널의 첫 미지원 명령은 `MRS X3, CTR_EL0`입니다. 초기 부팅 트레이스는 `docs/README.md`의 리눅스 커널 진입 절에서 재현할 수 있습니다.
+   - `CTR_EL0` 읽기는 명령·데이터 캐시 라인 크기를 64바이트로 보고합니다. 같은 Debian 커널은 이제 `DC CIVAC, X1`에서 멈춥니다. 부팅 트레이스는 `docs/README.md`의 리눅스 커널 진입 절에서 재현할 수 있습니다.
+   - `MIDR_EL1`, `MPIDR_EL1`, `DCZID_EL0`, `CLIDR_EL1`, `CSSELR_EL1`, `CCSIDR_EL1`, `ID_AA64*` 레지스터 구현.
    - `DC ZVA` (캐시라인 0 채우기) 구현, `DC CIVAC`/`IC IALLU` NOP 처리.
 2. **AArch64 리눅스 부트 프로토콜 + DTB + initramfs**
    - 1GiB RAM에 커널 `Image`와 DTB를 적재하고, 정해진 레지스터 상태로 EL1에서 실행하는 `--linux` 경로를 구현했습니다.

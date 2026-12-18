@@ -543,6 +543,7 @@ namespace cu::arm64{
             sysreg_mair_el1    = 0x4510,
             sysreg_vbar_el1   = 0x4600,
             sysreg_cntkctl_el1 = 0x4708,
+            sysreg_ctr_el0    = 0x5801,
             sysreg_nzcv       = 0x5a10,
             sysreg_daif       = 0x5a11,
             sysreg_tpidr_el0  = 0x5e82,
@@ -558,6 +559,10 @@ namespace cu::arm64{
         static constexpr std::uint32_t user_counter_enable = 1U << 1;
         static constexpr std::uint32_t user_timer_enable = 1U << 8;
         static constexpr std::uint64_t user_mask_access = 1ULL << 9;
+        static constexpr std::uint64_t user_cache_type_access = 1ULL << 15; // SCTLR_EL1.UCT
+        static constexpr std::uint32_t cache_line_words_log2 = 4; // 64 bytes, or 16 words
+        static constexpr std::uint32_t cache_type_register = (1U << 31) | (1U << 24) // RES1, CWG
+            | (cache_line_words_log2 << 16) | (3U << 14) | cache_line_words_log2; // DminLine, PIPT, IminLine
         static constexpr std::uint32_t pstate_il = 1U << 20;
         static constexpr std::uint32_t pstate_mode_mask = 0x1f;
         static constexpr std::uint32_t nzcv_mask = 0xfU << 28;
@@ -812,7 +817,7 @@ namespace cu::arm64{
 
         bool can_access_system_register(SystemRegister reg, bool read) const {
             if(reg == sysreg_nzcv || reg == sysreg_tpidr_el0 || reg == sysreg_daif) return true;
-            if(reg == sysreg_cntvct_el0) return read;
+            if(reg == sysreg_ctr_el0 || reg == sysreg_cntvct_el0) return read;
             if(reg == sysreg_cntfrq_el0) return read || exception_level() == 1;
             if(reg >= sysreg_cntv_tval_el0 && reg <= sysreg_cntv_cval_el0) return true;
             if(exception_level() == 0) return false;
@@ -823,6 +828,7 @@ namespace cu::arm64{
         bool trap_el0_system_access(SystemRegister reg, bool read) const {
             if(exception_level() != 0) return false;
             if(reg == sysreg_daif) return (mmu_.sctlr & user_mask_access) == 0;
+            if(reg == sysreg_ctr_el0) return read && (mmu_.sctlr & user_cache_type_access) == 0;
             if(reg >= sysreg_cntv_tval_el0 && reg <= sysreg_cntv_cval_el0){
                 return (cntkctl_el1_ & user_timer_enable) == 0;
             }
@@ -857,6 +863,7 @@ namespace cu::arm64{
             case sysreg_mair_el1:   return mmu_.mair;
             case sysreg_vbar_el1:   return vbar_el1_;
             case sysreg_cntkctl_el1: return cntkctl_el1_;
+            case sysreg_ctr_el0:    return cache_type_register;
             case sysreg_nzcv:       return nzcv_reg_.out().data << 28;
             case sysreg_daif:       return daif_;
             case sysreg_tpidr_el0:  return tpidr_el0_reg_.out().data;
@@ -895,6 +902,7 @@ namespace cu::arm64{
             case sysreg_cntv_tval_el0: timer_.set_timer_value(static_cast<std::uint32_t>(value)); break;
             case sysreg_cntv_ctl_el0:  timer_.set_control(static_cast<std::uint32_t>(value)); break;
             case sysreg_cntv_cval_el0: timer_.set_compare(value); break;
+            case sysreg_ctr_el0:
             case sysreg_currentel:
             case sysreg_cntvct_el0: break; // 읽기 전용
             }
@@ -1812,6 +1820,7 @@ namespace cu::arm64{
                 | bits_equal<15>(sysreg_id, sysreg_mair_el1)
                 | bits_equal<15>(sysreg_id, sysreg_vbar_el1)
                 | bits_equal<15>(sysreg_id, sysreg_cntkctl_el1)
+                | (is_mrs & bits_equal<15>(sysreg_id, sysreg_ctr_el0))
                 | bits_equal<15>(sysreg_id, sysreg_nzcv)
                 | bits_equal<15>(sysreg_id, sysreg_daif)
                 | bits_equal<15>(sysreg_id, sysreg_tpidr_el0)

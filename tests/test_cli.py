@@ -521,6 +521,38 @@ class CliTests(unittest.TestCase):
                         "Halted=yes (code=0, HLT/SVC) | EL=0"),
             )
 
+    def test_ctr_el0_read_only_cache_type(self):
+        self.check_binary(
+            "ctr_el0_read", instructions(0xD53B0023, HLT_0),  # MRS X3, CTR_EL0
+            stdout="X03 = 0x000000008104c004",  # RES1, CWG=1, DminLine=4, PIPT, IminLine=4
+        )
+        self.check_binary(
+            "ctr_el0_write", instructions(0xD51B0020),  # MSR S3_3_C0_C0_1, X0
+            exit_code=1, stdout="Cycles=0 | Halted=no",
+            stderr="PC=0x0: unsupported instruction 0xd51b0020",
+        )
+
+    def test_el0_ctr_access_follows_sctlr_uct(self):
+        for uct in (0, 1):
+            program = EL1_BOOT + instructions(
+                0xD2800001 | (uct << 20),  # MOV X1, #(UCT << 15)
+                0xD5181001,  # MSR SCTLR_EL1, X1
+                0x10000080,  # ADR X0, user entry (0x20)
+                0xD5184020,  # MSR ELR_EL1, X0
+                0xD518401F,  # MSR SPSR_EL1, XZR
+                ERET,
+                0xD53B0022,  # MRS X2, CTR_EL0
+                HLT_0,
+            )
+            program = program.ljust(0xC00, b"\0") + READ_ABORT_REGISTERS + SKIP_FAULTING_INSTRUCTION
+            expected = ("X02 = 0x000000008104c004",) if uct else (
+                "X02 = 0x0000000000000000", "X03 = 0x000000006232c041", "X04 = 0x0000000000000020",
+            )
+            self.check_binary(
+                f"el0_ctr_uct_{uct}", program, args=MMU_ARGS,
+                stdout=(*expected, "Halted=yes (code=0, HLT/SVC) | EL=0"),
+            )
+
     def test_cycle_limits(self):
         self.check_binary(
             "loop", instructions(0x14000000),  # B .

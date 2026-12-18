@@ -211,7 +211,7 @@ dtc -I dts -O dtb -o "$work/board.dtb" examples/linux_boot/board.dts
 ./arm64_cpu --perf --linux "$work/Image" --dtb "$work/board.dtb" --trace --max-cycles 100000
 ```
 
-검증에 사용한 Debian `6.12.117+deb13-arm64`의 Image SHA-256은 `0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65`입니다. 이 커널은 물리 주소 `0x40000000`에서 시작했고, 23사이클 뒤 `PC=0x40036a2c`(`Image+0x36a2c`)에서 첫 미지원 명령 `0xd53b0023`을 만났습니다. LLVM으로 역어셈블한 결과는 `MRS X3, CTR_EL0`이며, 커널이 부팅 인자를 보존한 메모리 범위에 대해 캐시 유지 작업을 시작하는 지점입니다. [Linux 부팅 인자 보존 코드](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/kernel/head.S)
+검증에 사용한 Debian `6.12.117+deb13-arm64`의 Image SHA-256은 `0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65`입니다. `--perf --trace`에서 커널은 `PC=0x40036a2c`의 `MRS X3, CTR_EL0`를 실행해 데이터 캐시 라인 크기 64바이트를 계산합니다. 32사이클을 실행한 뒤 `PC=0x40036a50`(`Image+0x36a50`)에서 첫 미지원 명령 `0xd50b7e21`을 만납니다. 역어셈블 결과는 부팅 인자 범위에 대한 캐시 유지 명령 `DC CIVAC, X1`입니다. [Linux 캐시 유지 코드](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/mm/cache.S#L125)
 
 ## CLI 회귀 테스트
 
