@@ -95,9 +95,9 @@ namespace cu::arm64{
         bits_t<4>  ctrl;
     };
 
-    // cu_sys_t::ctrl (4 bits) 레이아웃 (시스템/예외 명령어 제어)
+    // cu_sys_t::ctrl (5 bits) 레이아웃 (시스템/예외 명령어 제어)
     // [0]   : is_sys (1: 예외/특수 시스템 명령어)
-    // [3:1] : sys_op (DAIF immediate, HLT, BRK, SVC, MSR, CLREX, MRS, ERET)
+    // [4:1] : sys_op
     constexpr inline std::uint8_t sys_is_sys_offset = 0;
     constexpr inline std::uint8_t sys_op_offset     = 1;
 
@@ -109,10 +109,11 @@ namespace cu::arm64{
     constexpr inline std::uint8_t sys_op_clrex = 5;
     constexpr inline std::uint8_t sys_op_mrs   = 6;
     constexpr inline std::uint8_t sys_op_eret  = 7;
+    constexpr inline std::uint8_t sys_op_dc_civac = 8;
 
     struct cu_sys_t{
         bits_t<16> imm16; // 예외 즉시값 또는 MRS/MSR의 시스템 레지스터 번호
-        bits_t<4>  ctrl;
+        bits_t<5>  ctrl;
     };
 
     struct cu_result_t{
@@ -560,6 +561,8 @@ namespace cu::arm64{
         static constexpr std::uint32_t user_timer_enable = 1U << 8;
         static constexpr std::uint64_t user_mask_access = 1ULL << 9;
         static constexpr std::uint64_t user_cache_type_access = 1ULL << 15; // SCTLR_EL1.UCT
+        static constexpr std::uint64_t user_cache_maintenance = 1ULL << 26; // SCTLR_EL1.UCI
+        static constexpr std::uint32_t dc_civac_encoding = 0xd50b7e20U; // SYS #3, C7, C14, #1, Xt
         static constexpr std::uint32_t cache_line_words_log2 = 4; // 64 bytes, or 16 words
         static constexpr std::uint32_t cache_type_register = (1U << 31) | (1U << 24) // RES1, CWG
             | (cache_line_words_log2 << 16) | (3U << 14) | cache_line_words_log2; // DminLine, PIPT, IminLine
@@ -575,6 +578,7 @@ namespace cu::arm64{
         static constexpr std::uint32_t esr_data_abort = 0x24U << 26;
         static constexpr std::uint32_t esr_same_el = 1U << 26;
         static constexpr std::uint32_t esr_write = 1U << 6;
+        static constexpr std::uint32_t esr_cache_maintenance = 1U << 8;
         struct FetchResult {
             CycleStatus status;
             std::uint8_t fault = mmu::no_fault;
@@ -736,12 +740,12 @@ namespace cu::arm64{
             return take_memory_exception(pc_reg_.out().data, syndrome);
         }
 
-        CycleStatus handle_data_fault(std::uint64_t address, std::uint8_t fault, bool write){
+        CycleStatus handle_data_fault(std::uint64_t address, std::uint8_t fault, bool write, std::uint32_t iss_flags = 0){
             if(!memory_fault_exceptions_ && !mmu_.enabled()){
                 return fault == mmu::alignment_fault ? CycleStatus::unaligned_data : CycleStatus::data_out_of_bounds;
             }
             const auto same_el = exception_level() == 1 ? esr_same_el : 0;
-            return take_memory_exception(address, esr_data_abort | same_el | (write ? esr_write : 0) | fault);
+            return take_memory_exception(address, esr_data_abort | same_el | (write ? esr_write : 0) | iss_flags | fault);
         }
 
         DataFault prepare_data_access(std::uint64_t address, std::size_t element_bytes, std::size_t bytes,
@@ -836,9 +840,8 @@ namespace cu::arm64{
                 && (cntkctl_el1_ & user_counter_enable) == 0;
         }
 
-        static std::uint32_t system_register_syndrome(SystemRegister reg, std::uint32_t rt, bool read){
-            const auto encoding = static_cast<std::uint32_t>(reg);
-            const auto op0 = 2U | (encoding >> 14);
+        static std::uint32_t system_access_syndrome(std::uint32_t encoding, std::uint32_t rt, bool read){
+            const auto op0 = (encoding >> 14) & 3U;
             const auto op1 = (encoding >> 11) & 7U;
             const auto crn = (encoding >> 7) & 15U;
             const auto crm = (encoding >> 3) & 15U;
@@ -953,13 +956,33 @@ namespace cu::arm64{
                 clear_exclusive();
                 commit_register(pc_reg_, next_pc);
                 break;
+            case sys_op_dc_civac: {
+                const bool user = exception_level() == 0;
+                if(user && (mmu_.sctlr & user_cache_maintenance) == 0){
+                    const bits_t<5> rt(decoded.options.data >> opt_rd_offset);
+                    take_synchronous_exception(pc, system_access_syndrome(dc_civac_encoding >> 5,
+                        static_cast<std::uint32_t>(rt.data), false));
+                    break;
+                }
+                const auto address = decoded.op1.data;
+                const auto translation = mmu_.translate(bus_, address, mmu::Access::read, user);
+                if(translation.fault != mmu::no_fault){
+                    // Cache maintenance aborts report CM=1 and WnR=1.
+                    return handle_data_fault(address, translation.fault, true, esr_cache_maintenance);
+                }
+                // Stores already reach the bus directly, so there is no cached data to clean.
+                commit_register(pc_reg_, next_pc);
+                break;
+            }
             case sys_op_mrs:
             case sys_op_msr: {
                 const auto reg = static_cast<SystemRegister>(operand);
                 const bool read = operation == sys_op_mrs;
                 const bits_t<5> rt(decoded.options.data >> opt_rd_offset);
                 if(trap_el0_system_access(reg, read)){
-                    take_synchronous_exception(pc, system_register_syndrome(reg, static_cast<std::uint32_t>(rt.data), read));
+                    // MRS/MSR encodings have the high bit of op0 set.
+                    take_synchronous_exception(pc, system_access_syndrome(0x8000U | reg,
+                        static_cast<std::uint32_t>(rt.data), read));
                     break;
                 }
                 if(!can_access_system_register(reg, read)){
@@ -1030,17 +1053,14 @@ namespace cu::arm64{
                 result.mcycle.op3  = mux_bits<64>(a.mcycle.op3,  b.mcycle.op3,  sel);
                 result.mcycle.ctrl = mux_bits<4>(a.mcycle.ctrl, b.mcycle.ctrl, sel);
                 result.sys.imm16 = mux_bits<16>(a.sys.imm16, b.sys.imm16, sel);
-                result.sys.ctrl  = mux_bits<4>(a.sys.ctrl,  b.sys.ctrl,  sel);
+                result.sys.ctrl  = mux_bits(a.sys.ctrl, b.sys.ctrl, sel);
                 return result;
             }
         }
 
-        inline static bits_t<4> make_sys_ctrl(std::uint8_t is_sys, std::uint8_t sys_op){
-            bits_t<4> ctrl;
+        inline static bits_t<5> make_sys_ctrl(std::uint8_t is_sys, std::uint8_t sys_op){
+            bits_t<5> ctrl(static_cast<std::uint64_t>(sys_op) << sys_op_offset);
             ctrl.set_bit(sys_is_sys_offset, is_sys);
-            ctrl.set_bit(sys_op_offset,     sys_op & 0x01);
-            ctrl.set_bit(sys_op_offset + 1, (sys_op >> 1) & 0x01);
-            ctrl.set_bit(sys_op_offset + 2, (sys_op >> 2) & 0x01);
             return ctrl;
         }
 
@@ -1800,6 +1820,15 @@ namespace cu::arm64{
             res_daif.sys.ctrl = make_sys_ctrl(0x01, sys_op_daif);
             res_daif.sys.imm16 = bits_t<16>(((command.data >> 8) & 0xf) | (command.get_bit(5) << 4));
 
+            const auto is_dc_civac = bits_equal<27>(bits_t<27>(command.data >> 5), dc_civac_encoding >> 5);
+            cu_result_t res_dc_civac;
+            if (!Direct || is_dc_civac) {
+                const bits_t<5> rt(command.data);
+                res_dc_civac.op1 = read1(bits_t<6>(rt.data));
+                res_dc_civac.options = make_options(alu_add, rt, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00);
+                res_dc_civac.sys.ctrl = make_sys_ctrl(0x01, sys_op_dc_civac);
+            }
+
             // 8) MRS / MSR (시스템 레지스터)
             //    bits[31:22] == 1101010100, bit20 == 1, L=bit21 (1=MRS, 0=MSR)
             const std::uint8_t is_sysreg = bits_equal<10>(bits_t<10>(command.data >> 22), 0b1101010100ULL)
@@ -1855,6 +1884,7 @@ namespace cu::arm64{
             result = mux_cu_result(result, res_nop,       is_nop_sys);
             result = mux_cu_result(result, res_clrex,     is_clrex);
             result = mux_cu_result(result, res_daif,      is_daif);
+            result = mux_cu_result(result, res_dc_civac,  is_dc_civac);
             result = mux_cu_result(result, res_sysreg,   is_register_access);
             result = mux_cu_result(result, res_eret,     is_eret);
             return result;

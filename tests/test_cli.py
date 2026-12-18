@@ -553,6 +553,55 @@ class CliTests(unittest.TestCase):
                 stdout=(*expected, "Halted=yes (code=0, HLT/SVC) | EL=0"),
             )
 
+    def test_dc_civac_advances_pc_and_preserves_memory(self):
+        program = instructions(
+            0xD28020A1,  # MOV X1, #0x105 (unaligned address inside a cache line)
+            0xD2800540,  # MOV X0, #42
+            0xB9000020,  # STR W0, [X1]
+            0xD50B7E21,  # DC CIVAC, X1
+            0xB9400022,  # LDR W2, [X1]
+            HLT_0,
+        )
+        self.check_binary(
+            "dc_civac_el1", program,
+            stdout=("X02 = 0x000000000000002a", "Cycles=6 | Halted=yes"),
+            trace_text="PC=0x000c | INSN=0xd50b7e21 | +1 cyc | EL=1",
+        )
+
+    def test_dc_civac_translation_abort(self):
+        program = EL1_BOOT + MMU_SETUP + instructions(
+            0xD2840061,  # MOV X1, #0x2003 (unmapped)
+            0xD50B7E21,  # DC CIVAC, X1
+            HLT_0,
+        )
+        program = program.ljust(0xA00, b"\0") + READ_ABORT_REGISTERS + SKIP_FAULTING_INSTRUCTION
+        self.check_binary(
+            "dc_civac_translation_abort", with_page_tables(program, {}), args=MMU_ARGS,
+            stdout=("X02 = 0x0000000000002003", "X03 = 0x0000000096000147", "X04 = 0x000000000000002c",
+                    "Halted=yes (code=0, HLT/SVC) | EL=1"),
+        )
+
+    def test_el0_dc_civac_access_follows_sctlr_uci(self):
+        for uci in (0, 1):
+            program = EL1_BOOT + MMU_SETUP + instructions(
+                0xD2A00001 | (uci << 15),  # MOVZ X1, #(UCI << 10), LSL #16
+                0xF2800021,  # MOVK X1, #1 (keep MMU enabled)
+                0xD5181001,  # MSR SCTLR_EL1, X1
+                0x10000080,  # ADR X0, user entry (0x44)
+                0xD5184020,  # MSR ELR_EL1, X0
+                0xD518401F,  # MSR SPSR_EL1, XZR
+                ERET,
+                0xD2820021,  # MOV X1, #0x1001
+                0xD50B7E21,  # DC CIVAC, X1
+                HLT_0,
+            )
+            program = program.ljust(0xC00, b"\0") + READ_ABORT_REGISTERS + SKIP_FAULTING_INSTRUCTION
+            expected_syndrome = 0 if uci else 0x6212DC3C
+            self.check_binary(
+                f"el0_dc_civac_uci_{uci}", with_page_tables(program, {0x7008: 0x94C3}), args=MMU_ARGS,
+                stdout=(f"X03 = 0x{expected_syndrome:016x}", "Halted=yes (code=0, HLT/SVC) | EL=0"),
+            )
+
     def test_cycle_limits(self):
         self.check_binary(
             "loop", instructions(0x14000000),  # B .

@@ -93,7 +93,7 @@ ARMv8-A A64 최상위 인코딩(`bits[28:25]`)에 따라 6개 디코더 결과�
   - `[15]`: `unsupported` (`1`=미지원·미정의·실행 거절)
 - **`mem`** (`cu_mem_t`): `store_val`, `store_val2`, `rn`(writeback 대상), `rt2`(Pair 2번째 대상), `ctrl` (`bits_t<11>`: `is_mem`, `is_store`, `is_pair`, `size_code[1:0]`, `sign_ext`, `writeback`, `post_index`, `is_excl`, `is_cas`, `is_ordered`).
 - **`mcycle`** (`cu_mcycle_t`): `op3`(`Ra` 누적값), `ctrl` (`bits_t<4>`: `is_mcycle`, `kind[1:0]`, `sub_or_signed`).
-- **`sys`** (`cu_sys_t`): 예외 즉시값 또는 시스템 레지스터 번호를 담는 `imm16`과 `ctrl`(`is_sys`, `sys_op[2:0]`). `HLT`, `BRK`, `SVC`, `ERET`, `MRS`, `MSR`, `CLREX`를 제어합니다.
+- **`sys`** (`cu_sys_t`): 예외 즉시값 또는 시스템 레지스터 번호를 담는 `imm16`과 `ctrl`(`is_sys`, `sys_op[3:0]`). 예외 명령, 시스템 레지스터 접근, `CLREX`, `DC CIVAC`을 제어합니다.
 
 ### 5.3 멀티사이클 마이크로옵 FSM (`uop_`)
 곱셈·나눗셈 명령어가 `execute()`에 진입하면 `PC` 증가를 멈추고(`is_busy() == true`), 아키텍처 레지스터(`X0..X30`)와 분리된 내부 임시 레지스터(`reg_a`, `reg_b`, `reg_acc`, `reg_q`, `iter`, `phase`)를 사용해 **매 클록 `alu::alu_cal`을 정확히 1회씩** 실행합니다.
@@ -140,6 +140,8 @@ EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령
 `SCTLR_EL1.M`을 켜면 CU가 명령 인출과 데이터 접근의 가상 주소를 `mmu::Stage1`에 전달합니다. MMU는 `TCR_EL1`과 `TTBR0_EL1`·`TTBR1_EL1`에 따라 물리 RAM에서 테이블을 읽습니다. 4KiB granule, 최대 48비트 주소, 4KiB 페이지와 레벨 1·2 블록을 지원합니다. 리틀 엔디언 디스크립터의 AF·AP·PXN·UXN 및 상위 테이블 권한을 검사하고 `MAIR_EL1`로 Device 메모리 속성을 구분합니다. [Arm 주소 변환 가이드](https://support.arm.com/documentation/101811/0104/Translation-granule)
 
 변환된 물리 주소는 기존 `MemoryBus`로 전달됩니다. 변환이나 접근 권한 검사에 실패하면 `FAR_EL1`에 가상 주소를 기록하고 `ESR_EL1`에 예외 종류와 테이블 레벨을 기록합니다. 페이지 경계를 넘는 데이터 접근은 두 주소 범위를 먼저 확인하며, 둘째 페이지에서 실패하면 해당 페이지의 가상 주소를 기록합니다. 현재 모델은 매번 테이블을 읽고, 게스트가 AF를 설정하는 1단계 변환을 지원합니다. [Arm 예외 상태 레지스터 명세](https://support.arm.com/documentation/ddi0601/2024-06/AArch64-Registers/ESR-EL1--Exception-Syndrome-Register--EL1-)
+
+`DC CIVAC`은 EL0에서 `SCTLR_EL1.UCI`를 확인하고, MMU가 켜져 있으면 대상 주소의 변환과 읽기 권한을 검사합니다. 변환·권한 실패는 캐시 유지 Data Abort로 기록하며 `ESR_EL1.CM`과 `WnR`을 설정합니다. 메모리 쓰기가 버스에 직접 반영되는 모델에서 정상 실행은 주소 검사를 끝낸 뒤 한 사이클을 소비합니다. [Arm `DC CIVAC` 명세](https://support.arm.com/documentation/ddi0487/maa/-Part-C-The-AArch64-Instruction-Set/-Chapter-C5-The-A64-System-Instruction-Class/-C5-3-A64-System-instructions-for-cache-maintenance/-C5-3-21-DC-CIVAC--Data-or-unified-Cache-line-Clean-and-Invalidate-by-VA-to-PoC)
 
 ### 6.2 가상 타이머와 GICv2 IRQ
 
