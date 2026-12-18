@@ -532,6 +532,8 @@ namespace cu::arm64{
         enum class PStateMode : std::uint8_t { el0t = 0, el1t = 4, el1h = 5 };
 
         enum SystemRegister : std::uint16_t {
+            sysreg_mdscr_el1   = 0x0012,
+            sysreg_id_aa64dfr0_el1 = 0x4028,
             sysreg_sctlr_el1   = 0x4080,
             sysreg_cpacr_el1   = 0x4082,
             sysreg_ttbr0_el1   = 0x4100,
@@ -566,6 +568,8 @@ namespace cu::arm64{
         static constexpr std::uint64_t user_cache_type_access = 1ULL << 15; // SCTLR_EL1.UCT
         static constexpr std::uint64_t user_cache_maintenance = 1ULL << 26; // SCTLR_EL1.UCI
         static constexpr std::uint32_t cpacr_fpen_mask = 3U << 20; // CPACR_EL1.FPEN
+        static constexpr std::uint32_t mdscr_control_mask =
+            (1U << 15) | (1U << 13) | (1U << 12) | 1U; // MDE, KDE, TDCC, SS
         static constexpr std::uint32_t dc_civac_encoding = 0xd50b7e20U; // SYS #3, C7, C14, #1, Xt
         static constexpr std::uint32_t dc_ivac_encoding  = 0xd5087620U; // SYS #0, C7, C6, #1, Xt
         static constexpr std::uint32_t tlbi_vmalle1_encoding = 0xd508871fU; // SYS #0, C8, C7, #0, XZR
@@ -655,6 +659,7 @@ namespace cu::arm64{
         std::uint32_t spsr_el1_ = 0;
         std::uint32_t esr_el1_ = 0;
         std::uint32_t cpacr_el1_ = 0;
+        std::uint32_t mdscr_el1_ = 0;
         bool memory_fault_exceptions_ = false;
         MemoryBus bus_;
         mmu::Stage1 mmu_;
@@ -859,6 +864,8 @@ namespace cu::arm64{
 
         std::uint64_t read_system_register(SystemRegister reg) const {
             switch(reg){
+            case sysreg_mdscr_el1:  return mdscr_el1_;
+            case sysreg_id_aa64dfr0_el1: return 0; // Temporary value for Linux boot testing.
             case sysreg_sctlr_el1:  return mmu_.sctlr;
             case sysreg_cpacr_el1:  return cpacr_el1_;
             case sysreg_ttbr0_el1:  return mmu_.ttbr0;
@@ -889,6 +896,7 @@ namespace cu::arm64{
 
         void write_system_register(SystemRegister reg, std::uint64_t value){
             switch(reg){
+            case sysreg_mdscr_el1: mdscr_el1_ = static_cast<std::uint32_t>(value) & mdscr_control_mask; break;
             case sysreg_sctlr_el1: mmu_.sctlr = value; break;
             case sysreg_cpacr_el1: cpacr_el1_ = static_cast<std::uint32_t>(value) & cpacr_fpen_mask; break;
             case sysreg_ttbr0_el1: mmu_.ttbr0 = value; break;
@@ -914,6 +922,7 @@ namespace cu::arm64{
             case sysreg_cntv_tval_el0: timer_.set_timer_value(static_cast<std::uint32_t>(value)); break;
             case sysreg_cntv_ctl_el0:  timer_.set_control(static_cast<std::uint32_t>(value)); break;
             case sysreg_cntv_cval_el0: timer_.set_compare(value); break;
+            case sysreg_id_aa64dfr0_el1:
             case sysreg_ctr_el0:
             case sysreg_currentel:
             case sysreg_cntvct_el0: break; // 읽기 전용
@@ -1870,7 +1879,9 @@ namespace cu::arm64{
                 & command.get_bit(20);
             const auto is_mrs = command.get_bit(21);
             const bits_t<15> sysreg_id(command.data >> 5);
-            const std::uint8_t known_reg = bits_equal<15>(sysreg_id, sysreg_sctlr_el1)
+            const std::uint8_t known_reg = bits_equal<15>(sysreg_id, sysreg_mdscr_el1)
+                | (is_mrs & bits_equal<15>(sysreg_id, sysreg_id_aa64dfr0_el1))
+                | bits_equal<15>(sysreg_id, sysreg_sctlr_el1)
                 | bits_equal<15>(sysreg_id, sysreg_cpacr_el1)
                 | bits_equal<15>(sysreg_id, sysreg_ttbr0_el1)
                 | bits_equal<15>(sysreg_id, sysreg_ttbr1_el1)

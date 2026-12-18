@@ -147,6 +147,10 @@ EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령
 
 `CPACR_EL1`의 `FPEN[21:20]`은 0으로 초기화하며 EL1에서 읽고 쓸 수 있습니다. 나머지 필드는 읽으면 0이고, EL0에서 레지스터에 접근하면 미정의 명령 예외가 발생합니다. 현재 지원 범위는 레지스터 접근입니다. [Arm `CPACR_EL1` 명세](https://support.arm.com/documentation/ddi0601/2024-03/AArch64-Registers/CPACR-EL1--Architectural-Feature-Access-Control-Register)
 
+`MDSCR_EL1`은 0으로 초기화하며 EL1에서 `MDE`, `KDE`, `TDCC`, `SS`를 읽고 쓸 수 있습니다. 나머지 비트의 읽기값은 0이며, EL0에서 레지스터를 읽거나 쓰면 미정의 명령 예외가 발생합니다. 현재 지원 범위는 디버그 제어 비트의 저장과 읽기입니다. [Arm `MDSCR_EL1` 명세](https://support.arm.com/documentation/ddi0601/latest/AArch64-Registers/MDSCR-EL1--Monitor-Debug-System-Control-Register)
+
+`ID_AA64DFR0_EL1`은 EL1에서 읽을 수 있으며, 현재 리눅스 부팅 검증용 임시 값 0을 반환합니다. `PMUVer=0`은 PMU 미구현을 뜻하며, 이 값에 포함된 `DebugVer=0`은 Arm 명세의 예약값입니다. EL0 읽기는 미정의 명령 예외를 발생시킵니다. [Arm `ID_AA64DFR0_EL1` 명세](https://support.arm.com/documentation/ddi0601/2025-06/AArch64-Registers/ID-AA64DFR0-EL1--AArch64-Debug-Feature-Register-0?lang=en)
+
 ### 6.2 가상 타이머와 GICv2 IRQ
 
 가상 카운터는 시뮬레이션 사이클마다 한 틱씩 증가합니다. `CNTFRQ_EL0`의 초기값은 1MHz이며, 호스트 통계의 사이클 초기화와 별도로 카운터가 계속 진행합니다. `CNTV_TVAL_EL0`은 부호 있는 32비트 상대 시간, `CNTV_CVAL_EL0`은 절대 비교값입니다. `CNTV_CTL_EL0`의 `ENABLE`·`IMASK`와 만료 상태에 따라 GIC의 PPI 27에 레벨 신호를 보냅니다. [Arm 가상 타이머 명세](https://support.arm.com/documentation/ddi0601/2024-03/AArch64-Registers/CNTV-TVAL-EL0--Counter-timer-Virtual-Timer-TimerValue-Register)

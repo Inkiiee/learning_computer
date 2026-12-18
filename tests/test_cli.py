@@ -554,6 +554,18 @@ class CliTests(unittest.TestCase):
                         "Halted=yes (code=0, HLT/SVC) | EL=0"),
             )
 
+    def test_id_aa64dfr0_el1_read_only_boot_value(self):
+        self.check_binary(
+            "id_aa64dfr0_el1_read", instructions(MOV_X1_1, 0xD5380501, HLT_0),  # MRS X1, ID_AA64DFR0_EL1
+            stdout=("X01 = 0x0000000000000000", "Cycles=3 | Halted=yes (code=0, HLT/SVC) | EL=1"),
+            trace_text="PC=0x0004 | INSN=0xd5380501 | +1 cyc | EL=1",
+        )
+        self.check_binary(
+            "id_aa64dfr0_el1_write", instructions(0xD5180501),  # MSR S3_0_C0_C5_0, X1
+            exit_code=1, stdout="Cycles=0 | Halted=no",
+            stderr="PC=0x0: unsupported instruction 0xd5180501",
+        )
+
     def test_ctr_el0_read_only_cache_type(self):
         self.check_binary(
             "ctr_el0_read", instructions(0xD53B0023, HLT_0),  # MRS X3, CTR_EL0
@@ -842,6 +854,9 @@ class CliTests(unittest.TestCase):
             ("msr_far", 0xD5186000),        # MSR FAR_EL1, X0
             ("mrs_cpacr", 0xD5381042),      # MRS X2, CPACR_EL1
             ("msr_cpacr", 0xD518105F),      # MSR CPACR_EL1, XZR
+            ("mrs_mdscr", 0xD5300242),      # MRS X2, MDSCR_EL1
+            ("msr_mdscr", 0xD5100241),      # MSR MDSCR_EL1, X1
+            ("mrs_id_aa64dfr0", 0xD5380502),  # MRS X2, ID_AA64DFR0_EL1
             ("tlbi_vmalle1", TLBI_VMALLE1),
         )
         for name, word in cases:
@@ -874,6 +889,26 @@ class CliTests(unittest.TestCase):
                     "X04 = 0x0000000000100000", "X05 = 0x0000000000000000",
                     "Cycles=10 | Halted=yes (code=0, HLT/SVC) | EL=1"),
             trace_text="PC=0x001c | INSN=0xd518105f | +1 cyc | EL=1",
+        )
+
+    def test_mdscr_el1_reads_and_writes_debug_controls(self):
+        self.check_binary(
+            "mdscr_el1", instructions(
+                0xD5300242,  # MRS X2, MDSCR_EL1 (initial value)
+                0xD2820001,  # MOV X1, #0x1000 (TDCC)
+                0xD5100241,  # MSR MDSCR_EL1, X1 (Linux boot initialization)
+                0xD5300243,  # MRS X3, MDSCR_EL1
+                0x92800001,  # MOVN X1, #0 (all bits set)
+                0xD5100241,  # MSR MDSCR_EL1, X1
+                0xD5300244,  # MRS X4, MDSCR_EL1 (MDE, KDE, TDCC, SS)
+                0xD510025F,  # MSR MDSCR_EL1, XZR
+                0xD5300245,  # MRS X5, MDSCR_EL1
+                HLT_0,
+            ),
+            stdout=("X02 = 0x0000000000000000", "X03 = 0x0000000000001000",
+                    "X04 = 0x000000000000b001", "X05 = 0x0000000000000000",
+                    "Cycles=10 | Halted=yes (code=0, HLT/SVC) | EL=1"),
+            trace_text="PC=0x0008 | INSN=0xd5100241 | +1 cyc | EL=1",
         )
 
     def test_far_el1_can_be_written_in_el1(self):
