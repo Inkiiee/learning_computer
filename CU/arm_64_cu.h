@@ -11,6 +11,8 @@
 #include "bus/memory_bus.h"
 #include "common/common_functions.h"
 #include "common/common_types.h"
+#include "devices/generic_timer.h"
+#include "devices/gic_v2.h"
 #include "mmu/stage1.h"
 #include "Register/D_flip_flop/flip_flop.h"
 #include "perf/integer_ops.h"
@@ -95,10 +97,11 @@ namespace cu::arm64{
 
     // cu_sys_t::ctrl (4 bits) 레이아웃 (시스템/예외 명령어 제어)
     // [0]   : is_sys (1: 예외/특수 시스템 명령어)
-    // [3:1] : sys_op (HLT, BRK, SVC, MSR, CLREX, MRS, ERET)
+    // [3:1] : sys_op (DAIF immediate, HLT, BRK, SVC, MSR, CLREX, MRS, ERET)
     constexpr inline std::uint8_t sys_is_sys_offset = 0;
     constexpr inline std::uint8_t sys_op_offset     = 1;
 
+    constexpr inline std::uint8_t sys_op_daif  = 0;
     constexpr inline std::uint8_t sys_op_hlt   = 1;
     constexpr inline std::uint8_t sys_op_brk   = 2;
     constexpr inline std::uint8_t sys_op_svc   = 3;
@@ -135,6 +138,7 @@ namespace cu::arm64{
         CycleStatus status;
         bits_t<32> instruction;
         bool instruction_fetched = false;
+        bool irq_taken = false;
     };
 
     template <bool Direct>
@@ -201,7 +205,7 @@ namespace cu::arm64{
         inline CycleStatus execute_instruction(const cu_result_t& decoded_command){
             if(illegal_execution_state_){
                 take_synchronous_exception(pc_reg_.out(), esr_a64 | esr_illegal_state);
-                ++total_cycles_;
+                advance_cycle();
                 return CycleStatus::success;
             }
             if(decoded_command.options.get_bit(opt_unsupported_offset)){
@@ -215,7 +219,7 @@ namespace cu::arm64{
             // 멀티사이클 명령어(곱셈/나눗셈)는 CU 내부 마이크로옵 FSM으로 진입하고 PC를 정지(stall)
             if(decoded_command.mcycle.ctrl.get_bit(mc_is_mcycle_offset)){
                 start_micro_op(decoded_command);
-                total_cycles_++;
+                advance_cycle();
                 return CycleStatus::success;
             }
 
@@ -348,7 +352,7 @@ namespace cu::arm64{
             // 실행에 성공했으므로 PC를 갱신한다.
             bits_t<64> next_pc = mux_bits<64>(pc_plus_4, alu_result, pc_write);
             commit_register(pc_reg_, next_pc);
-            total_cycles_++;
+            advance_cycle();
             return CycleStatus::success;
         }
 
@@ -361,6 +365,7 @@ namespace cu::arm64{
                 execute_micro_op_cycle();
                 return true;
             }
+            if(take_pending_irq()) return true;
             auto decoded = decode(command);
             return execute(decoded);
         }
@@ -376,6 +381,7 @@ namespace cu::arm64{
                 execute_micro_op_cycle();
                 return {CycleStatus::success, {}};
             }
+            if(take_pending_irq()) return {CycleStatus::success, {}, false, true};
             bits_t<32> command;
             const auto fetch = fetch_instruction(command);
             if(fetch.status != CycleStatus::success) return {handle_fetch_fault(fetch), {}};
@@ -385,6 +391,12 @@ namespace cu::arm64{
         // 명령어 1개가 완전히 끝날 때까지 실행 (멀티사이클 명령어는 완료될 때까지 자동 사이클 진행)
         // 이미 멀티사이클 명령을 실행 중이면 새 명령은 발행하지 않는다.
         inline cu_result_t step(const bits_t<32>& command){
+            if(!halted_ && !uop_.active && take_pending_irq()) return {};
+            return step_instruction(command);
+        }
+
+    private:
+        inline cu_result_t step_instruction(const bits_t<32>& command){
             auto decoded = decode(command);
             if(!execute(decoded)){
                 decoded.options.set_bit(opt_unsupported_offset, 0x01);
@@ -396,6 +408,7 @@ namespace cu::arm64{
             return decoded;
         }
 
+    public:
         inline cu_result_t step(){
             if(halted_) return make_unsupported();
             if(uop_.active){
@@ -405,9 +418,10 @@ namespace cu::arm64{
                 }
                 return decoded;
             }
+            if(take_pending_irq()) return {};
             bits_t<32> command;
             const auto fetch = fetch_instruction(command);
-            if(fetch.status == CycleStatus::success) return step(command);
+            if(fetch.status == CycleStatus::success) return step_instruction(command);
             if(handle_fetch_fault(fetch) == CycleStatus::success) return {};
             return make_unsupported();
         }
@@ -467,6 +481,7 @@ namespace cu::arm64{
         // 메모리 접근 및 프로그램 적재 도우미
         inline MemoryBus& bus() { return bus_; }
         inline const MemoryBus& bus() const { return bus_; }
+        inline devices::GicV2& gic() { return gic_; }
         inline Ram& ram() { return bus_.ram(); }
         inline const Ram& ram() const { return bus_.ram(); }
 
@@ -527,19 +542,29 @@ namespace cu::arm64{
             sysreg_far_el1    = 0x4300,
             sysreg_mair_el1    = 0x4510,
             sysreg_vbar_el1   = 0x4600,
+            sysreg_cntkctl_el1 = 0x4708,
             sysreg_nzcv       = 0x5a10,
             sysreg_daif       = 0x5a11,
             sysreg_tpidr_el0  = 0x5e82,
-            sysreg_cntvct_el0 = 0x5f02
+            sysreg_cntfrq_el0 = 0x5f00,
+            sysreg_cntvct_el0 = 0x5f02,
+            sysreg_cntv_tval_el0 = 0x5f18,
+            sysreg_cntv_ctl_el0  = 0x5f19,
+            sysreg_cntv_cval_el0 = 0x5f1a
         };
 
         static constexpr std::uint32_t daif_mask = 0xfU << 6;
+        static constexpr std::uint32_t irq_mask = 1U << 7;
+        static constexpr std::uint32_t user_counter_enable = 1U << 1;
+        static constexpr std::uint32_t user_timer_enable = 1U << 8;
+        static constexpr std::uint64_t user_mask_access = 1ULL << 9;
         static constexpr std::uint32_t pstate_il = 1U << 20;
         static constexpr std::uint32_t pstate_mode_mask = 0x1f;
         static constexpr std::uint32_t nzcv_mask = 0xfU << 28;
         static constexpr std::uint32_t esr_a64 = 1U << 25;
         static constexpr std::uint32_t esr_illegal_state = 0x0eU << 26;
         static constexpr std::uint32_t esr_svc = 0x15U << 26;
+        static constexpr std::uint32_t esr_system_register_trap = 0x18U << 26;
         static constexpr std::uint32_t esr_instruction_abort = 0x20U << 26;
         static constexpr std::uint32_t esr_pc_alignment = 0x22U << 26;
         static constexpr std::uint32_t esr_data_abort = 0x24U << 26;
@@ -617,6 +642,10 @@ namespace cu::arm64{
         bool memory_fault_exceptions_ = false;
         MemoryBus bus_;
         mmu::Stage1 mmu_;
+        devices::GenericTimer timer_;
+        devices::GicV2 gic_;
+        // Preserve the simulator's existing EL0 counter access at startup.
+        std::uint32_t cntkctl_el1_ = user_counter_enable;
         std::conditional_t<Direct, direct_op_state_t, micro_op_state_t> uop_;
         std::uint64_t total_cycles_ = 0;
         bool halted_ = false;
@@ -655,26 +684,43 @@ namespace cu::arm64{
             return pstate_mode_ == PStateMode::el1h ? sp_el1_reg_ : sp_el0_reg_;
         }
 
-        void take_synchronous_exception(bits_t<64> return_pc, std::uint32_t syndrome){
-            // AArch64 동기 예외 벡터: 같은 EL의 SP0, 같은 EL의 SPx, 하위 EL 순서.
-            std::uint64_t offset = 0;
-            if(pstate_mode_ == PStateMode::el1h) offset = 0x200;
-            if(pstate_mode_ == PStateMode::el0t) offset = 0x400;
+        void enter_el1_exception(bits_t<64> return_pc, std::uint64_t offset){
+            // AArch64 exception vector groups for current EL with SP0/SPx and lower EL.
+            if(pstate_mode_ == PStateMode::el1h) offset += 0x200;
+            if(pstate_mode_ == PStateMode::el0t) offset += 0x400;
 
             spsr_el1_ = static_cast<std::uint32_t>(nzcv_reg_.out().data << 28) | daif_
                 | (illegal_execution_state_ ? pstate_il : 0) | static_cast<std::uint8_t>(pstate_mode_);
             elr_el1_ = return_pc.data;
-            esr_el1_ = syndrome;
             pstate_mode_ = PStateMode::el1h;
             daif_ = daif_mask;
             illegal_execution_state_ = false;
             commit_register(pc_reg_, add_address(bits_t<64>(vbar_el1_), offset));
         }
 
+        void take_synchronous_exception(bits_t<64> return_pc, std::uint32_t syndrome){
+            esr_el1_ = syndrome;
+            enter_el1_exception(return_pc, 0);
+        }
+
+        void advance_cycle(){
+            ++total_cycles_;
+            timer_.tick();
+            gic_.set_level(devices::GenericTimer::virtual_interrupt_id, timer_.irq_asserted());
+        }
+
+        bool take_pending_irq(){
+            if((daif_ & irq_mask) || illegal_execution_state_ || !gic_.irq_pending()) return false;
+            // No instruction has been fetched yet. Resume at this PC after ERET.
+            enter_el1_exception(pc_reg_.out(), 0x80);
+            advance_cycle();
+            return true;
+        }
+
         CycleStatus take_memory_exception(std::uint64_t address, std::uint32_t syndrome){
             far_el1_ = address;
             take_synchronous_exception(pc_reg_.out(), esr_a64 | syndrome);
-            ++total_cycles_;
+            advance_cycle();
             return CycleStatus::success;
         }
 
@@ -765,11 +811,34 @@ namespace cu::arm64{
         }
 
         bool can_access_system_register(SystemRegister reg, bool read) const {
-            if(reg == sysreg_nzcv || reg == sysreg_tpidr_el0) return true;
+            if(reg == sysreg_nzcv || reg == sysreg_tpidr_el0 || reg == sysreg_daif) return true;
             if(reg == sysreg_cntvct_el0) return read;
+            if(reg == sysreg_cntfrq_el0) return read || exception_level() == 1;
+            if(reg >= sysreg_cntv_tval_el0 && reg <= sysreg_cntv_cval_el0) return true;
             if(exception_level() == 0) return false;
             if(reg == sysreg_sp_el0) return pstate_mode_ == PStateMode::el1h;
             return reg != sysreg_currentel || read;
+        }
+
+        bool trap_el0_system_access(SystemRegister reg, bool read) const {
+            if(exception_level() != 0) return false;
+            if(reg == sysreg_daif) return (mmu_.sctlr & user_mask_access) == 0;
+            if(reg >= sysreg_cntv_tval_el0 && reg <= sysreg_cntv_cval_el0){
+                return (cntkctl_el1_ & user_timer_enable) == 0;
+            }
+            return read && (reg == sysreg_cntfrq_el0 || reg == sysreg_cntvct_el0)
+                && (cntkctl_el1_ & user_counter_enable) == 0;
+        }
+
+        static std::uint32_t system_register_syndrome(SystemRegister reg, std::uint32_t rt, bool read){
+            const auto encoding = static_cast<std::uint32_t>(reg);
+            const auto op0 = 2U | (encoding >> 14);
+            const auto op1 = (encoding >> 11) & 7U;
+            const auto crn = (encoding >> 7) & 15U;
+            const auto crm = (encoding >> 3) & 15U;
+            const auto op2 = encoding & 7U;
+            return esr_a64 | esr_system_register_trap | (op0 << 20) | (op2 << 17)
+                | (op1 << 14) | (crn << 10) | (rt << 5) | (crm << 1) | static_cast<std::uint32_t>(read);
         }
 
         std::uint64_t read_system_register(SystemRegister reg) const {
@@ -787,10 +856,15 @@ namespace cu::arm64{
             case sysreg_far_el1:    return far_el1_;
             case sysreg_mair_el1:   return mmu_.mair;
             case sysreg_vbar_el1:   return vbar_el1_;
+            case sysreg_cntkctl_el1: return cntkctl_el1_;
             case sysreg_nzcv:       return nzcv_reg_.out().data << 28;
             case sysreg_daif:       return daif_;
             case sysreg_tpidr_el0:  return tpidr_el0_reg_.out().data;
-            case sysreg_cntvct_el0: return total_cycles_;
+            case sysreg_cntfrq_el0: return timer_.frequency();
+            case sysreg_cntvct_el0: return timer_.counter();
+            case sysreg_cntv_tval_el0: return timer_.timer_value();
+            case sysreg_cntv_ctl_el0:  return timer_.control();
+            case sysreg_cntv_cval_el0: return timer_.compare();
             }
             return 0;
         }
@@ -811,9 +885,16 @@ namespace cu::arm64{
             case sysreg_far_el1:   far_el1_ = value; break;
             case sysreg_mair_el1:  mmu_.mair = value; break;
             case sysreg_vbar_el1:  vbar_el1_ = value & ~0x7ffULL; break;
+            case sysreg_cntkctl_el1:
+                cntkctl_el1_ = static_cast<std::uint32_t>(value) & (user_counter_enable | user_timer_enable);
+                break;
             case sysreg_nzcv:      set_nzcv(bits_t<4>(value >> 28)); break;
             case sysreg_daif:      daif_ = static_cast<std::uint32_t>(value) & daif_mask; break;
             case sysreg_tpidr_el0: set_tpidr_el0(value); break;
+            case sysreg_cntfrq_el0:    timer_.set_frequency(static_cast<std::uint32_t>(value)); break;
+            case sysreg_cntv_tval_el0: timer_.set_timer_value(static_cast<std::uint32_t>(value)); break;
+            case sysreg_cntv_ctl_el0:  timer_.set_control(static_cast<std::uint32_t>(value)); break;
+            case sysreg_cntv_cval_el0: timer_.set_compare(value); break;
             case sysreg_currentel:
             case sysreg_cntvct_el0: break; // 읽기 전용
             }
@@ -826,6 +907,20 @@ namespace cu::arm64{
             const auto next_pc = add_address(pc, 4);
 
             switch(operation){
+            case sys_op_daif: {
+                if(trap_el0_system_access(sysreg_daif, false)){
+                    constexpr auto sctlr_uma_trap = (3U << 14) | (4U << 10) | (31U << 5);
+                    const auto clr = (operand >> 4) & 1;
+                    const auto iss = sctlr_uma_trap | ((6U | clr) << 17) | ((operand & 0xfU) << 1);
+                    take_synchronous_exception(pc, esr_a64 | esr_system_register_trap | iss);
+                    break;
+                }
+                const auto mask = static_cast<std::uint32_t>(operand & 0xfU) << 6;
+                if(operand & 0x10) daif_ &= ~mask;
+                else daif_ |= mask;
+                commit_register(pc_reg_, next_pc);
+                break;
+            }
             case sys_op_hlt:
             case sys_op_brk:
                 halt(operand);
@@ -836,7 +931,7 @@ namespace cu::arm64{
                 last_svc_imm_ = operand;
                 if(svc_handler_){
                     commit_register(pc_reg_, next_pc);
-                    ++total_cycles_;
+                    advance_cycle();
                     svc_handler_(*this, operand);
                     return CycleStatus::success;
                 }
@@ -854,12 +949,16 @@ namespace cu::arm64{
             case sys_op_msr: {
                 const auto reg = static_cast<SystemRegister>(operand);
                 const bool read = operation == sys_op_mrs;
+                const bits_t<5> rt(decoded.options.data >> opt_rd_offset);
+                if(trap_el0_system_access(reg, read)){
+                    take_synchronous_exception(pc, system_register_syndrome(reg, static_cast<std::uint32_t>(rt.data), read));
+                    break;
+                }
                 if(!can_access_system_register(reg, read)){
                     take_synchronous_exception(pc, esr_a64);
                     break;
                 }
                 if(read){
-                    const bits_t<5> rt(decoded.options.data >> opt_rd_offset);
                     write_x(static_cast<std::uint8_t>(rt.data), read_system_register(reg));
                 } else {
                     write_system_register(reg, decoded.op1.data);
@@ -871,7 +970,7 @@ namespace cu::arm64{
                 return CycleStatus::unsupported_instruction;
             }
 
-            ++total_cycles_;
+            advance_cycle();
             return CycleStatus::success;
         }
 
@@ -1082,8 +1181,8 @@ namespace cu::arm64{
         }
 
         inline void execute_micro_op_cycle(){
+            advance_cycle();
             if constexpr (Direct) {
-                ++total_cycles_;
                 if (--uop_.cycles_left == 0) finish_micro_op(uop_.result);
             } else {
                 execute_gate_micro_op_cycle();
@@ -1098,8 +1197,6 @@ namespace cu::arm64{
             const bits_t<5> alu_lsr(0b01000);
             const bits_t<64> one(1);
             const std::uint64_t width = uop_.sf ? 64 : 32;
-
-            total_cycles_++;
 
             if(uop_.kind == mc_kind_mul_acc){
                 if(uop_.phase == 0){
@@ -1688,6 +1785,13 @@ namespace cu::arm64{
             res_clrex.options  = make_options(alu_add, zr_reg, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00);
             res_clrex.sys.ctrl = make_sys_ctrl(0x01, sys_op_clrex);
 
+            const std::uint8_t is_daif = bits_equal<20>(sys_hi20, 0xD5034U)
+                & bits_equal<8>(bits_t<8>(command.data & 0xdfU), 0xdfU);
+            cu_result_t res_daif;
+            res_daif.options = make_options(alu_add, zr_reg, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00);
+            res_daif.sys.ctrl = make_sys_ctrl(0x01, sys_op_daif);
+            res_daif.sys.imm16 = bits_t<16>(((command.data >> 8) & 0xf) | (command.get_bit(5) << 4));
+
             // 8) MRS / MSR (시스템 레지스터)
             //    bits[31:22] == 1101010100, bit20 == 1, L=bit21 (1=MRS, 0=MSR)
             const std::uint8_t is_sysreg = bits_equal<10>(bits_t<10>(command.data >> 22), 0b1101010100ULL)
@@ -1707,10 +1811,15 @@ namespace cu::arm64{
                 | bits_equal<15>(sysreg_id, sysreg_far_el1)
                 | bits_equal<15>(sysreg_id, sysreg_mair_el1)
                 | bits_equal<15>(sysreg_id, sysreg_vbar_el1)
+                | bits_equal<15>(sysreg_id, sysreg_cntkctl_el1)
                 | bits_equal<15>(sysreg_id, sysreg_nzcv)
                 | bits_equal<15>(sysreg_id, sysreg_daif)
                 | bits_equal<15>(sysreg_id, sysreg_tpidr_el0)
-                | (is_mrs & bits_equal<15>(sysreg_id, sysreg_cntvct_el0));
+                | bits_equal<15>(sysreg_id, sysreg_cntfrq_el0)
+                | (is_mrs & bits_equal<15>(sysreg_id, sysreg_cntvct_el0))
+                | bits_equal<15>(sysreg_id, sysreg_cntv_tval_el0)
+                | bits_equal<15>(sysreg_id, sysreg_cntv_ctl_el0)
+                | bits_equal<15>(sysreg_id, sysreg_cntv_cval_el0);
             const std::uint8_t is_register_access = is_sysreg & known_reg;
             cu_result_t res_sysreg;
             if (!Direct || is_register_access) {
@@ -1736,6 +1845,7 @@ namespace cu::arm64{
             result = mux_cu_result(result, res_exc,       is_exc);
             result = mux_cu_result(result, res_nop,       is_nop_sys);
             result = mux_cu_result(result, res_clrex,     is_clrex);
+            result = mux_cu_result(result, res_daif,      is_daif);
             result = mux_cu_result(result, res_sysreg,   is_register_access);
             result = mux_cu_result(result, res_eret,     is_eret);
             return result;

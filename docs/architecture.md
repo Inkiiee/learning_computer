@@ -106,7 +106,7 @@ ARMv8-A A64 최상위 인코딩(`bits[28:25]`)에 따라 6개 디코더 결과�
 
 ### 5.4 실행 인터페이스 및 Exclusive 모니터
 - `step_cycle()`: 정확히 **1클록** 진행(멀티사이클 진행 중이면 마이크로옵 1회 수행, 새 명령 fetch 안 함).
-- `step_cycle_result()`: 1클록 진행 결과로 정지와 인출·디코드·데이터 접근 오류를 구분합니다. `instruction_fetched`가 참이면 인출한 기계어도 반환합니다. 게스트 예외 진입도 1클록을 소비합니다.
+- `step_cycle_result()`: 1클록 진행 결과로 정지와 인출·디코드·데이터 접근 오류를 구분합니다. `instruction_fetched`가 참이면 인출한 기계어도 반환합니다. 게스트 예외 진입은 1클록을 소비하며 IRQ 진입은 `irq_taken`으로 표시합니다.
 - `step()`: 명령어 **1개가 완전히 끝날 때까지** 실행.
 - `run(max_cycles)`: `HLT`/`BRK`/오류 또는 최대 사이클 도달까지 RAM에서 `try_fetch()`하며 실행.
 - `HLT`/`BRK` 정지 시 `PC`는 해당 명령어에 머물며, `resume()` 호출 시 기본적으로 다음 명령(`PC + 4`)에서 재개합니다. 정지 중 `set_pc()`를 호출하면 지정한 주소에서 재개합니다.
@@ -140,3 +140,11 @@ EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령
 `SCTLR_EL1.M`을 켜면 CU가 명령 인출과 데이터 접근의 가상 주소를 `mmu::Stage1`에 전달합니다. MMU는 `TCR_EL1`과 `TTBR0_EL1`·`TTBR1_EL1`에 따라 물리 RAM에서 테이블을 읽습니다. 4KiB granule, 최대 48비트 주소, 4KiB 페이지와 레벨 1·2 블록을 지원합니다. 리틀 엔디언 디스크립터의 AF·AP·PXN·UXN 및 상위 테이블 권한을 검사하고 `MAIR_EL1`로 Device 메모리 속성을 구분합니다. [Arm 주소 변환 가이드](https://support.arm.com/documentation/101811/0104/Translation-granule)
 
 변환된 물리 주소는 기존 `MemoryBus`로 전달됩니다. 변환이나 접근 권한 검사에 실패하면 `FAR_EL1`에 가상 주소를 기록하고 `ESR_EL1`에 예외 종류와 테이블 레벨을 기록합니다. 페이지 경계를 넘는 데이터 접근은 두 주소 범위를 먼저 확인하며, 둘째 페이지에서 실패하면 해당 페이지의 가상 주소를 기록합니다. 현재 모델은 매번 테이블을 읽고, 게스트가 AF를 설정하는 1단계 변환을 지원합니다. [Arm 예외 상태 레지스터 명세](https://support.arm.com/documentation/ddi0601/2024-06/AArch64-Registers/ESR-EL1--Exception-Syndrome-Register--EL1-)
+
+### 6.2 가상 타이머와 GICv2 IRQ
+
+가상 카운터는 시뮬레이션 사이클마다 한 틱씩 증가합니다. `CNTFRQ_EL0`의 초기값은 1MHz이며, 호스트 통계의 사이클 초기화와 별도로 카운터가 계속 진행합니다. `CNTV_TVAL_EL0`은 부호 있는 32비트 상대 시간, `CNTV_CVAL_EL0`은 절대 비교값입니다. `CNTV_CTL_EL0`의 `ENABLE`·`IMASK`와 만료 상태에 따라 GIC의 PPI 27에 레벨 신호를 보냅니다. [Arm 가상 타이머 명세](https://support.arm.com/documentation/ddi0601/2024-03/AArch64-Registers/CNTV-TVAL-EL0--Counter-timer-Virtual-Timer-TimerValue-Register)
+
+`--system`은 `GICD`를 물리 주소 `0x08000000`에, `GICC`를 `0x08010000`에 연결합니다. 현재 모델은 단일 코어의 레벨 방식 PPI·SPI, 한 IRQ 그룹, 인터럽트 활성화, 우선순위와 마스크, `IAR`·`EOIR`을 지원합니다. 타이머 핸들러는 타이머 신호를 해제한 뒤 `EOIR`에 쓰는 방식으로 인터럽트를 마칩니다. [Arm GICv2 명세](https://support.arm.com/documentation/ihi0048/b/Interrupt-Handling-and-Prioritization/General-handling-of-interrupts)
+
+CPU는 명령 사이에 `PSTATE.I`와 GIC의 IRQ 출력을 확인합니다. `EL1h`에서는 `VBAR_EL1 + 0x280`, EL0 AArch64에서는 `VBAR_EL1 + 0x480`을 사용합니다. `ELR_EL1`에는 다음 인출 주소를 저장하므로 `ERET` 뒤에 그 명령부터 실행합니다. 이 모델에서 `WFI`는 기존 힌트 동작을 사용하며, 예제는 EL0 루프에서 타이머 IRQ를 기다립니다. [Arm AArch64 예외 모델](https://documentation-service.arm.com/static/63a065c41d698c4dc521cb1c#page=34)

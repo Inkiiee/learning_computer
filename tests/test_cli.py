@@ -57,6 +57,15 @@ MMU_EL0_BOOT = EL1_BOOT + MMU_SETUP + instructions(
     ERET,
 )
 MMU_ARGS = ("--system", "--max-cycles", "256")
+ENABLE_GIC_TIMER_PPI = instructions(
+    0x52800020,  # MOV W0, #1
+    0xB9000160,  # STR W0, [X11] (GICD_CTLR)
+    0xB9000180,  # STR W0, [X12] (GICC_CTLR)
+    0x52A10000,  # MOVZ W0, #0x800, LSL #16 (PPI 27)
+    0xB9010160,  # STR W0, [X11, #0x100] (GICD_ISENABLER0)
+    0x52801FE0,  # MOV W0, #0xff
+    0xB9000580,  # STR W0, [X12, #4] (GICC_PMR)
+)
 
 
 def with_page_tables(program, entries):
@@ -368,6 +377,135 @@ class CliTests(unittest.TestCase):
                     "Halted=yes (code=0, HLT/SVC) | EL=0"),
             trace_text="PC=0x1000 | FETCH FAULT | +1 cyc | EL=0 -> 1",
         )
+
+    def test_mmu_virtual_timer_irq_return_and_pl011_output(self):
+        boot = EL1_BOOT + MMU_SETUP + instructions(
+            0xD2A0080A,  # MOVZ X10, #0x40, LSL #16 (PL011 VA)
+            0x9140054B,  # ADD X11, X10, #1, LSL #12 (GICD VA)
+            0x9140094C,  # ADD X12, X10, #2, LSL #12 (GICC VA)
+        ) + ENABLE_GIC_TIMER_PPI
+        program = boot + instructions(
+            0xD2800180,  # MOV X0, #12
+            0xD51BE300,  # MSR CNTV_TVAL_EL0, X0
+            0xD2800020,  # MOV X0, #1
+            0xD51BE320,  # MSR CNTV_CTL_EL0, X0
+            0x10000080,  # ADR X0, user entry (0x70)
+            0xD5184020,  # MSR ELR_EL1, X0
+            0xD518401F,  # MSR SPSR_EL1, XZR (EL0, IRQ unmasked)
+            ERET,
+            0x34000005,  # CBZ W5, . (wait for the interrupt)
+            0x52800E07,  # MOV W7, #0x70
+            0xB9002D47,  # STR W7, [X10, #0x2c]
+            0x10000107,  # ADR X7, message (0x9c)
+            0x384014E8,  # LDRB W8, [X7], #1
+            0x34000068,  # CBZ W8, 0x90
+            0xB9000148,  # STR W8, [X10]
+            0x17FFFFFD,  # B 0x80
+            0x52806027,  # MOV W7, #0x301
+            0xB9003147,  # STR W7, [X10, #0x30] (drain UART FIFO)
+            HLT_0,
+        ) + b"timer irq ok\n\0"
+        program = program.ljust(0xC80, b"\0") + instructions(
+            0xD5384243,  # MRS X3, CurrentEL
+            0xB9400D82,  # LDR W2, [X12, #0xc] (GICC_IAR)
+            0xD53BE324,  # MRS X4, CNTV_CTL_EL0
+            0xD5384026,  # MRS X6, ELR_EL1
+            0xD51BE33F,  # MSR CNTV_CTL_EL0, XZR
+            0xB9001182,  # STR W2, [X12, #0x10] (GICC_EOIR)
+            0x110004A5,  # ADD W5, W5, #1
+            ERET,
+        )
+        program = with_page_tables(program, {
+            0x6010: 0x8003,
+            0x8000: 0x0060000009000447,
+            0x8008: 0x0060000008000407,
+            0x8010: 0x0060000008010407,
+        })
+        self.check_binary(
+            "mmu_timer_irq", program, args=MMU_ARGS,
+            stdout=("timer irq ok\n", "X02 = 0x000000000000001b", "X03 = 0x0000000000000004",
+                    "X04 = 0x0000000000000005", "X05 = 0x0000000000000001", "X06 = 0x0000000000000070",
+                    "Halted=yes (code=0, HLT/SVC) | EL=0"),
+            trace_text=("PC=0x0070 | IRQ | +1 cyc | EL=0 -> 1", "PC=0x0c80 | INSN=0xd5384243",
+                        "PC=0x0c9c | INSN=0xd69f03e0 | +1 cyc | EL=1 -> 0",
+                        "PC=0x0094 | INSN=0xb9003147 | +1 cyc | EL=0"),
+        )
+
+    def test_timer_and_cpu_irq_masks_and_eoi(self):
+        boot = EL1_BOOT + instructions(
+            0xD2A1000B,  # MOVZ X11, #0x800, LSL #16 (GICD PA)
+            0xD2A1002C,  # MOVZ X12, #0x801, LSL #16 (GICC PA)
+        ) + ENABLE_GIC_TIMER_PPI
+        program = boot + instructions(
+            0xD50342DF,  # MSR DAIFSet, #2
+            0xD2800060,  # MOV X0, #3 (ENABLE and IMASK)
+            0xD51BE320,  # MSR CNTV_CTL_EL0, X0
+            0xD51BE31F,  # MSR CNTV_TVAL_EL0, XZR (expired immediately)
+            0xD53BE327,  # MRS X7, CNTV_CTL_EL0 (status still set while masked)
+            0xB9400D88,  # LDR W8, [X12, #0xc] (spurious while the timer is masked)
+            0xD2800020,  # MOV X0, #1
+            0xD51BE320,  # MSR CNTV_CTL_EL0, X0 (assert interrupt to GIC)
+            0xB9420169,  # LDR W9, [X11, #0x200] (GICD_ISPENDR0)
+            0xD50342FF,  # MSR DAIFClr, #2
+            0xD2800541,  # MOV X1, #42 (next instruction after IRQ)
+            0xB9400D8A,  # LDR W10, [X12, #0xc] (spurious again after EOI)
+            HLT_0,
+        )
+        program = program.ljust(0xA80, b"\0") + instructions(
+            0xD5384003,  # MRS X3, SPSR_EL1
+            0xB9400D82,  # LDR W2, [X12, #0xc] (GICC_IAR)
+            0xD5384026,  # MRS X6, ELR_EL1
+            0xB9430164,  # LDR W4, [X11, #0x300] (GICD_ISACTIVER0)
+            0xD51BE33F,  # MSR CNTV_CTL_EL0, XZR
+            0xB9001182,  # STR W2, [X12, #0x10] (GICC_EOIR)
+            ERET,
+        )
+        self.check_binary(
+            "timer_irq_masks_and_eoi", program, args=MMU_ARGS,
+            stdout=("X01 = 0x000000000000002a", "X02 = 0x000000000000001b", "X03 = 0x0000000000000345",
+                    "X04 = 0x0000000008000000", "X06 = 0x0000000000000054", "X07 = 0x0000000000000007",
+                    "X08 = 0x00000000000003ff", "X09 = 0x0000000008000000", "X10 = 0x00000000000003ff",
+                    "Halted=yes (code=0, HLT/SVC) | EL=1"),
+            trace_text=("PC=0x0054 | IRQ | +1 cyc | EL=1", "PC=0x0a80 | INSN=0xd5384003",
+                        "PC=0x0054 | INSN=0xd2800541"),
+        )
+
+    def test_virtual_timer_registers(self):
+        program = instructions(
+            0xD53BE000,  # MRS X0, CNTFRQ_EL0
+            0xD2800541,  # MOV X1, #42
+            0xD51BE001,  # MSR CNTFRQ_EL0, X1
+            0xD53BE001,  # MRS X1, CNTFRQ_EL0
+            0xD53BE042,  # MRS X2, CNTVCT_EL0
+            0xD2800026,  # MOV X6, #1
+            0xD51BE326,  # MSR CNTV_CTL_EL0, X6
+            0x12800006,  # MOVN W6, #0 (-1 in the 32-bit timer value)
+            0xD51BE306,  # MSR CNTV_TVAL_EL0, X6
+            0xD53BE323,  # MRS X3, CNTV_CTL_EL0
+            0xD53BE344,  # MRS X4, CNTV_CVAL_EL0
+            0xD51BE35F,  # MSR CNTV_CVAL_EL0, XZR
+            0xD53BE305,  # MRS X5, CNTV_TVAL_EL0
+            HLT_0,
+        )
+        self.check_binary(
+            "virtual_timer_registers", program, args=("--system",),
+            stdout=("X00 = 0x00000000000f4240", "X01 = 0x000000000000002a", "X02 = 0x0000000000000004",
+                    "X03 = 0x0000000000000005", "X04 = 0x0000000000000007", "X05 = 0x00000000fffffff4",
+                    "Halted=yes (code=0, HLT/SVC) | EL=1"),
+        )
+
+    def test_el0_timer_and_daif_access_traps(self):
+        for name, word, syndrome in (
+            ("timer_control", 0xD53BE322, 0x6232F847),  # MRS X2, CNTV_CTL_EL0
+            ("daif_clear", 0xD50342FF, 0x620ED3E4),    # MSR DAIFClr, #2
+        ):
+            program = EL0_BOOT + instructions(word, HLT_0)
+            program = program.ljust(0xC00, b"\0") + READ_ABORT_REGISTERS + SKIP_FAULTING_INSTRUCTION
+            self.check_binary(
+                f"el0_{name}_trap", program, args=MMU_ARGS,
+                stdout=(f"X03 = 0x{syndrome:016x}", "X04 = 0x0000000000000018",
+                        "Halted=yes (code=0, HLT/SVC) | EL=0"),
+            )
 
     def test_cycle_limits(self):
         self.check_binary(

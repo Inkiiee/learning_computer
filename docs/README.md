@@ -36,7 +36,9 @@
 ├── bus/
 │   └── memory_bus.h               # 물리 주소를 RAM 또는 MMIO 장치로 전달
 ├── devices/
-│   └── pl011.h                    # PL011 UART의 폴링 송신 모델
+│   ├── pl011.h                    # PL011 UART의 폴링 송신 모델
+│   ├── generic_timer.h            # 카운터와 EL1 가상 타이머
+│   └── gic_v2.h                   # 단일 코어 GICv2 인터럽트 컨트롤러
 ├── mmu/
 │   └── stage1.h                   # EL0·EL1 4KiB 주소 변환과 접근 권한 검사
 ├── CU/
@@ -82,7 +84,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -I . arm64_cpu.cpp -o arm64_cpu
    - 4바이트 배수 크기의 Little-Endian AArch64 flat 바이너리를 RAM `0x0000`에 적재하고 `SP_EL1 = RAM 크기 - 0x1000`으로 초기화한 뒤 `EL1h`에서 실행합니다.
    - 바이너리가 RAM 용량(65,536바이트)을 초과하면 파일 내용을 읽기 전에 거부합니다.
    - 프로세스 종료 코드는 게스트 정지(`HLT`, `BRK`, `SVC exit`)에 `0`, 파일 적재·실행 오류에 `1`, 사이클 한도 도달에 `2`입니다. 게스트 정지 코드는 레지스터 상태와 함께 출력합니다. `--max-cycles 0`은 사이클 한도를 해제합니다.
-   - `--system`을 사용하면 `SVC`와 메모리 접근 예외를 게스트의 `VBAR_EL1` 벡터로 전달합니다. 기본 실행에서는 메모리 접근 실패를 CLI 오류로 보고합니다. `--trace`는 실행 EL과 예외 진입·복귀에 따른 EL 전환을 표시합니다.
+   - `--system`을 사용하면 `SVC`와 메모리 접근 예외를 게스트의 `VBAR_EL1` 벡터로 전달하고 GICv2를 MMIO에 연결합니다. 기본 실행에서는 메모리 접근 실패를 CLI 오류로 보고합니다. `--trace`는 타이머 IRQ 진입과 예외 진입·복귀에 따른 EL 전환을 표시합니다.
    - 기본 실행에서 `SVC #0`은 호스트 데모 핸들러를 호출합니다. Linux AArch64와 같이 `X8`에 호출 번호를 두며, 아래 세 동작을 처리합니다.
      - `X8 = 1`은 프로젝트 전용 호출로, `X0`의 정수를 10진수와 16진수로 출력합니다.
      - `X8 = 64`는 `write` 번호를 사용합니다. RAM의 `X1` 주소부터 최대 `X2`바이트를 표준 출력으로 보내고, 출력한 바이트 수를 `X0`에 반환합니다. 입력 `X0`의 파일 디스크립터는 무시합니다.
@@ -175,6 +177,20 @@ llvm-objcopy-14 -O binary --only-section=.text "$work/mmu.o" "$work/mmu.bin"
 
 EL1 시작 코드가 4KiB 페이지 테이블을 만들고, PL011 물리 주소 `0x09000000`을 EL0에서 쓸 수 있는 가상 주소 `0x00400000`에 매핑합니다. EL0이 미매핑 주소 `0x00401000`을 읽으면 EL1 핸들러가 `FAR_EL1 = 0x00401000`과 `ESR_EL1 = 0x92000007`(레벨 3 변환 실패)을 확인합니다. `ERET`으로 돌아온 EL0이 PL011의 가상 주소에 써서 `mmu ok`를 출력합니다.
 
+### MMU를 켠 상태에서 타이머 IRQ 처리하기
+
+저장소 루트에서 LLVM 도구로 [타이머 IRQ 예제](../examples/el0_timer_irq/start.S)를 빌드합니다.
+
+```bash
+work=$(mktemp -d)
+llvm-mc-14 -triple=aarch64 -filetype=obj examples/el0_timer_irq/start.S -o "$work/irq.o"
+llvm-objcopy-14 -O binary --only-section=.text "$work/irq.o" "$work/irq.bin"
+./arm64_cpu "$work/irq.bin" --system --trace
+./arm64_cpu --perf "$work/irq.bin" --system --trace
+```
+
+시작 코드는 PL011과 GICv2를 가상 주소에 매핑하고 가상 타이머를 설정한 뒤 EL0으로 진입합니다. 타이머가 만료되면 GIC가 PPI 27을 전달합니다. EL1에서 `GICC_IAR`을 읽어 인터럽트 번호를 확인하고, 타이머를 끈 뒤 `GICC_EOIR`에 씁니다. `ERET`으로 돌아온 EL0이 PL011에 `timer irq ok`를 출력합니다.
+
 ## CLI 회귀 테스트
 
 저장소 루트에서 위의 명령으로 시뮬레이터를 빌드한 뒤, 실행 파일 경로를 테스트 스크립트에 전달합니다. 테스트에는 Python 3 표준 라이브러리만 사용합니다.
@@ -191,6 +207,6 @@ Linux
 python3 tests/test_cli.py ./arm64_cpu
 ```
 
-테스트는 임시 디렉터리에 AArch64 raw 바이너리를 생성해 두 백엔드에서 일반 모드와 `--trace` 모드로 각각 실행합니다. 종료 코드, 레지스터 상태, 멀티사이클 명령의 진행 상태, 64KiB 적재 경계와 PL011 송신을 검증합니다. 예외 테스트는 `SVC` 벡터 선택, Instruction/Data Abort의 상태 레지스터와 `ERET` 복귀를 확인합니다. MMU 테스트는 가상 PL011 주소, 변환·권한 예외, 페이지 경계를 넘는 접근과 상위 주소 영역의 명령 인출을 확인합니다. 내장 자가 테스트와 데모도 두 백엔드에서 실행합니다.
+테스트는 임시 디렉터리에 AArch64 raw 바이너리를 생성해 두 백엔드에서 일반 모드와 `--trace` 모드로 각각 실행합니다. 종료 코드, 레지스터 상태, 멀티사이클 명령의 진행 상태, 64KiB 적재 경계와 PL011 송신을 검증합니다. 예외 테스트는 `SVC` 벡터 선택, Instruction/Data Abort의 상태 레지스터와 `ERET` 복귀를 확인합니다. MMU 검증에는 가상 PL011 접근, 변환·권한 예외, 페이지 경계 접근, 상위 주소 영역의 명령 인출과 가상 타이머 IRQ가 포함됩니다. 타이머 마스크와 CPU IRQ 마스크도 각각 검증합니다.
 
 [GitHub Actions 워크플로](../.github/workflows/cli-tests.yml)는 `main` 브랜치에 푸시하거나 `main`을 대상으로 하는 PR을 열고 갱신할 때 Windows/MSVC와 Linux/GCC에서 같은 테스트를 실행합니다. GitHub의 Actions 탭에서 수동 실행도 할 수 있습니다.
