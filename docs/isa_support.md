@@ -44,8 +44,10 @@
 | Exception Return | `ERET` | 1 | EL1에서 `ELR_EL1`과 `SPSR_EL1`로 복귀. AArch64 `EL0t`, `EL1t`, `EL1h` 지원 |
 | Hints & Barriers | `NOP`, `YIELD`, `WFE`, `WFI`, `SEV`, `SEVL`, `DSB`, `DMB`, `ISB`, `CLREX` | 1 | `CLREX`는 Exclusive 모니터 해제, 나머지는 단일 코어 NOP |
 | System Registers | `MRS`, `MSR` (`NZCV`, `TPIDR_EL0`, `CNTVCT_EL0`, `VBAR_EL1`, `ELR_EL1`, `SPSR_EL1`, `ESR_EL1`, `FAR_EL1`, `SP_EL0`, `CurrentEL`, `SPSel`, `DAIF`) | 1 | `CurrentEL`과 `CNTVCT_EL0`는 읽기 전용. `MSR`은 레지스터 형식을 지원 |
+| Architectural Feature Access | `MRS`, `MSR` (`CPACR_EL1`) | 1 | EL1에서 `FPEN[21:20]`을 읽고 씀. 초깃값과 나머지 필드의 읽기값은 0. EL0에서는 미정의 명령 예외 발생 |
 | Cache Type | `MRS Xt, CTR_EL0` | 1 | 명령·데이터 캐시 라인을 각각 64바이트로 보고. EL0 읽기는 `SCTLR_EL1.UCT`로 제어 |
-| Cache Maintenance | `DC CIVAC, Xt` | 1 | EL0 명령 권한은 `SCTLR_EL1.UCI`로 제어. MMU 주소 변환 실패는 캐시 유지 Data Abort로 전달 |
+| Cache Maintenance | `DC CIVAC, Xt`, `DC IVAC, Xt` | 1 | `DC CIVAC`은 `SCTLR_EL1.UCI`에 따라 EL0에서 실행 가능. `DC IVAC`은 EL1 전용이며 MMU 쓰기 권한을 검사. 주소 변환이나 권한 검사 실패는 캐시 유지 Data Abort로 전달 |
+| TLB Maintenance | `TLBI VMALLE1` | 1 | EL1에서 실행하며 EL0에서는 미정의 명령 예외 발생. 현재 MMU는 주소 변환마다 페이지 테이블을 읽음 |
 | Interrupt Masks | `MSR DAIFSet, #imm`, `MSR DAIFClr, #imm` | 1 | 지정한 `PSTATE.DAIF` 비트를 설정하거나 해제 |
 | Generic Timer Registers | `MRS`, `MSR` (`CNTFRQ_EL0`, `CNTKCTL_EL1`, `CNTV_TVAL_EL0`, `CNTV_CTL_EL0`, `CNTV_CVAL_EL0`) | 1 | 가상 타이머와 EL0 카운터·타이머 접근 제어 |
 | MMU Registers | `MRS`, `MSR` (`SCTLR_EL1`, `TCR_EL1`, `TTBR0_EL1`, `TTBR1_EL1`, `MAIR_EL1`) | 1 | EL0·EL1의 4KiB 1단계 주소 변환 |

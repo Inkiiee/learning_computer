@@ -93,7 +93,7 @@ ARMv8-A A64 최상위 인코딩(`bits[28:25]`)에 따라 6개 디코더 결과�
   - `[15]`: `unsupported` (`1`=미지원·미정의·실행 거절)
 - **`mem`** (`cu_mem_t`): `store_val`, `store_val2`, `rn`(writeback 대상), `rt2`(Pair 2번째 대상), `ctrl` (`bits_t<11>`: `is_mem`, `is_store`, `is_pair`, `size_code[1:0]`, `sign_ext`, `writeback`, `post_index`, `is_excl`, `is_cas`, `is_ordered`).
 - **`mcycle`** (`cu_mcycle_t`): `op3`(`Ra` 누적값), `ctrl` (`bits_t<4>`: `is_mcycle`, `kind[1:0]`, `sub_or_signed`).
-- **`sys`** (`cu_sys_t`): 예외 즉시값 또는 시스템 레지스터 번호를 담는 `imm16`과 `ctrl`(`is_sys`, `sys_op[3:0]`). 예외 명령, 시스템 레지스터 접근, `CLREX`, `DC CIVAC`을 제어합니다.
+- **`sys`** (`cu_sys_t`): 예외 즉시값 또는 시스템 레지스터 번호를 담는 `imm16`과 `ctrl`(`is_sys`, `sys_op[3:0]`). 예외 명령, 시스템 레지스터 접근, `CLREX`, 캐시 유지 명령을 제어합니다.
 
 ### 5.3 멀티사이클 마이크로옵 FSM (`uop_`)
 곱셈·나눗셈 명령어가 `execute()`에 진입하면 `PC` 증가를 멈추고(`is_busy() == true`), 아키텍처 레지스터(`X0..X30`)와 분리된 내부 임시 레지스터(`reg_a`, `reg_b`, `reg_acc`, `reg_q`, `iter`, `phase`)를 사용해 **매 클록 `alu::alu_cal`을 정확히 1회씩** 실행합니다.
@@ -141,7 +141,11 @@ EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령
 
 변환된 물리 주소는 기존 `MemoryBus`로 전달됩니다. 변환이나 접근 권한 검사에 실패하면 `FAR_EL1`에 가상 주소를 기록하고 `ESR_EL1`에 예외 종류와 테이블 레벨을 기록합니다. 페이지 경계를 넘는 데이터 접근은 두 주소 범위를 먼저 확인하며, 둘째 페이지에서 실패하면 해당 페이지의 가상 주소를 기록합니다. 현재 모델은 매번 테이블을 읽고, 게스트가 AF를 설정하는 1단계 변환을 지원합니다. [Arm 예외 상태 레지스터 명세](https://support.arm.com/documentation/ddi0601/2024-06/AArch64-Registers/ESR-EL1--Exception-Syndrome-Register--EL1-)
 
-`DC CIVAC`은 EL0에서 `SCTLR_EL1.UCI`를 확인하고, MMU가 켜져 있으면 대상 주소의 변환과 읽기 권한을 검사합니다. 변환·권한 실패는 캐시 유지 Data Abort로 기록하며 `ESR_EL1.CM`과 `WnR`을 설정합니다. 메모리 쓰기가 버스에 직접 반영되는 모델에서 정상 실행은 주소 검사를 끝낸 뒤 한 사이클을 소비합니다. [Arm `DC CIVAC` 명세](https://support.arm.com/documentation/ddi0487/maa/-Part-C-The-AArch64-Instruction-Set/-Chapter-C5-The-A64-System-Instruction-Class/-C5-3-A64-System-instructions-for-cache-maintenance/-C5-3-21-DC-CIVAC--Data-or-unified-Cache-line-Clean-and-Invalidate-by-VA-to-PoC)
+`DC CIVAC`은 EL0에서 `SCTLR_EL1.UCI`를 확인하고, MMU가 켜져 있으면 대상 주소의 변환과 읽기 권한을 검사합니다. `DC IVAC`은 EL1에서만 실행할 수 있으며, MMU가 켜져 있으면 대상 주소의 변환과 쓰기 권한을 검사합니다. 두 명령 모두 변환이나 권한 검사에 실패하면 `FAR_EL1`에 대상 가상 주소를 기록하고 `ESR_EL1.CM`과 `WnR`을 설정한 Data Abort를 발생시킵니다. 메모리 쓰기가 버스에 직접 반영되는 모델에서 두 명령의 정상 실행은 주소 검사와 PC 전진에 한 사이클을 소비합니다. [Arm `DC CIVAC` 명세](https://support.arm.com/documentation/ddi0487/maa/-Part-C-The-AArch64-Instruction-Set/-Chapter-C5-The-A64-System-Instruction-Class/-C5-3-A64-System-instructions-for-cache-maintenance/-C5-3-21-DC-CIVAC--Data-or-unified-Cache-line-Clean-and-Invalidate-by-VA-to-PoC), [Arm `DC IVAC` 명세](https://support.arm.com/documentation/ddi0601/2022-03/AArch64-Instructions/DC-IVAC--Data-or-unified-Cache-line-Invalidate-by-VA-to-PoC)
+
+`TLBI VMALLE1`은 EL1에서 EL0·EL1의 1단계 주소 변환 캐시를 무효화하는 명령입니다. 현재 MMU는 매번 페이지 테이블을 읽으므로 EL1에서 실행하면 한 사이클 뒤 다음 명령으로 진행합니다. EL0에서 실행하면 미정의 명령 예외가 발생합니다. 이 모델은 Arm 명세에서 허용하는 대로 `Rt` 필드를 `XZR`로 처리합니다. [Arm `TLBI VMALLE1` 명세](https://support.arm.com/documentation/ddi0601/2026-03/AArch64-Instructions/TLBI-VMALLE1--TLBI-VMALLE1NXS--TLB-Invalidate-by-VMID--All-at-stage-1--EL1)
+
+`CPACR_EL1`의 `FPEN[21:20]`은 0으로 초기화하며 EL1에서 읽고 쓸 수 있습니다. 나머지 필드는 읽으면 0이고, EL0에서 레지스터에 접근하면 미정의 명령 예외가 발생합니다. 현재 지원 범위는 레지스터 접근입니다. [Arm `CPACR_EL1` 명세](https://support.arm.com/documentation/ddi0601/2024-03/AArch64-Registers/CPACR-EL1--Architectural-Feature-Access-Control-Register)
 
 ### 6.2 가상 타이머와 GICv2 IRQ
 

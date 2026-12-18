@@ -211,7 +211,7 @@ dtc -I dts -O dtb -o "$work/board.dtb" examples/linux_boot/board.dts
 ./arm64_cpu --perf --linux "$work/Image" --dtb "$work/board.dtb" --trace --max-cycles 100000
 ```
 
-검증에 사용한 Debian `6.12.117+deb13-arm64`의 Image SHA-256은 `0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65`입니다. `--perf --trace`에서 커널은 `MRS X3, CTR_EL0`로 64바이트 라인 크기를 구하고 `PC=0x40036a50`의 `DC CIVAC, X1`을 실행합니다. 36사이클 뒤 `PC=0x40036a68`(`Image+0x36a68`)에서 첫 미지원 명령 `0xd5087620`을 만납니다. 역어셈블 결과는 같은 캐시 유지 루틴의 `DC IVAC, X0`입니다. [Linux 캐시 유지 코드](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/mm/cache.S#L125)
+검증에 사용한 Debian `6.12.117+deb13-arm64`의 Image SHA-256은 `0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65`입니다. `--perf --trace`에서 커널은 `MRS X3, CTR_EL0`로 64바이트 라인 크기를 구하고 `DC CIVAC, X1`과 `DC IVAC, X0`을 실행합니다. 이후 `TLBI VMALLE1`과 `MSR CPACR_EL1, XZR`을 통과하고, 31,845사이클을 완료한 시점에 `PC=0x41d2493c`(`Image+0x1d2493c`)에서 첫 미지원 명령 `MSR MDSCR_EL1, X1`(`0xd5100241`)을 만납니다. 이때 `X1`은 `0x1000`입니다. [Linux CPU 초기화 코드](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/mm/proc.S#L423-L431)
 
 ## CLI 회귀 테스트
 

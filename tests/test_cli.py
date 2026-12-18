@@ -11,6 +11,7 @@ RAM_SIZE = 64 * 1024
 HLT_0 = 0xD4400000
 HLT_42 = 0xD4400540
 ERET = 0xD69F03E0
+TLBI_VMALLE1 = 0xD508871F
 MOV_X1_1 = 0xD2800021
 MOV_X1_RAM_END = 0xD2A00021  # MOVZ X1, #1, LSL #16
 BR_X1 = 0xD61F0020
@@ -308,6 +309,38 @@ class CliTests(unittest.TestCase):
                         "PC=0x0064 | INSN=0xb90030c7 | +1 cyc | EL=0"),
         )
 
+    def test_tlbi_vmalle1_without_mmu(self):
+        for name, word in (("xzr", TLBI_VMALLE1), ("x1", (TLBI_VMALLE1 & ~31) | 1)):
+            self.check_binary(
+                f"tlbi_vmalle1_{name}", instructions(MOV_X1_1, word, HLT_0),
+                stdout=("X01 = 0x0000000000000001", "Cycles=3 | Halted=yes (code=0, HLT/SVC) | EL=1"),
+                trace_text=f"PC=0x0004 | INSN=0x{word:08x} | +1 cyc | EL=1",
+            )
+
+    def test_tlbi_vmalle1_after_remapping(self):
+        program = EL1_BOOT + MMU_SETUP + instructions(
+            0xD2820001,  # MOV X1, #0x1000 (virtual page to remap)
+            0xB9400022,  # LDR W2, [X1] (from physical page 0x9000)
+            0xD28E0103,  # MOV X3, #0x7008 (address of the leaf descriptor)
+            0xF900007F,  # STR XZR, [X3] (invalidate the old descriptor)
+            0xD5033A9F,  # DSB ISHST
+            TLBI_VMALLE1,
+            0xD5033B9F,  # DSB ISH
+            0xD2948064,  # MOV X4, #0xa403 (new physical page with AF set)
+            0xF9000064,  # STR X4, [X3]
+            0xD5033A9F,  # DSB ISHST
+            0xD5033FDF,  # ISB
+            0xB9400025,  # LDR W5, [X1] (from physical page 0xa000)
+            HLT_0,
+        )
+        image = with_page_tables(program, {0x7008: 0x9403, 0x7038: 0x7403})
+        image.extend(instructions(17).ljust(0x1000, b"\0") + instructions(42))
+        self.check_binary(
+            "tlbi_vmalle1_remap", image, args=MMU_ARGS,
+            stdout=("X02 = 0x0000000000000011", "X05 = 0x000000000000002a", "Halted=yes (code=0, HLT/SVC) | EL=1"),
+            trace_text="PC=0x003c | INSN=0xd508871f | +1 cyc | EL=1",
+        )
+
     def test_mmu_data_fault_codes(self):
         cases = (
             ("read_only", 0xF900003F, 0x94C3, 0x9200004F),  # STR XZR, [X1]
@@ -553,20 +586,21 @@ class CliTests(unittest.TestCase):
                 stdout=(*expected, "Halted=yes (code=0, HLT/SVC) | EL=0"),
             )
 
-    def test_dc_civac_advances_pc_and_preserves_memory(self):
-        program = instructions(
-            0xD28020A1,  # MOV X1, #0x105 (unaligned address inside a cache line)
-            0xD2800540,  # MOV X0, #42
-            0xB9000020,  # STR W0, [X1]
-            0xD50B7E21,  # DC CIVAC, X1
-            0xB9400022,  # LDR W2, [X1]
-            HLT_0,
-        )
-        self.check_binary(
-            "dc_civac_el1", program,
-            stdout=("X02 = 0x000000000000002a", "Cycles=6 | Halted=yes"),
-            trace_text="PC=0x000c | INSN=0xd50b7e21 | +1 cyc | EL=1",
-        )
+    def test_dc_cache_maintenance_advances_pc_and_preserves_memory(self):
+        for name, word in (("civac", 0xD50B7E21), ("ivac", 0xD5087621)):
+            program = instructions(
+                0xD28020A1,  # MOV X1, #0x105 (unaligned address inside a cache line)
+                0xD2800540,  # MOV X0, #42
+                0xB9000020,  # STR W0, [X1]
+                word,        # DC CIVAC / DC IVAC, X1
+                0xB9400022,  # LDR W2, [X1]
+                HLT_0,
+            )
+            self.check_binary(
+                f"dc_{name}_el1", program,
+                stdout=("X02 = 0x000000000000002a", "Cycles=6 | Halted=yes"),
+                trace_text=f"PC=0x000c | INSN=0x{word:08x} | +1 cyc | EL=1",
+            )
 
     def test_dc_civac_translation_abort(self):
         program = EL1_BOOT + MMU_SETUP + instructions(
@@ -579,6 +613,44 @@ class CliTests(unittest.TestCase):
             "dc_civac_translation_abort", with_page_tables(program, {}), args=MMU_ARGS,
             stdout=("X02 = 0x0000000000002003", "X03 = 0x0000000096000147", "X04 = 0x000000000000002c",
                     "Halted=yes (code=0, HLT/SVC) | EL=1"),
+        )
+
+    def test_dc_ivac_checks_mmu_write_access(self):
+        program = EL1_BOOT + MMU_SETUP + instructions(
+            0xD2820061,  # MOV X1, #0x1003
+            0xD5087621,  # DC IVAC, X1
+            HLT_0,
+        )
+        program = program.ljust(0xA00, b"\0") + READ_ABORT_REGISTERS + SKIP_FAULTING_INSTRUCTION
+        for name, descriptor, syndrome in (
+            ("writable", 0x9403, 0),
+            ("read_only", 0x9483, 0x9600014F),
+            ("unmapped", 0, 0x96000147),
+        ):
+            expected_far = 0x1003 if syndrome else 0
+            expected_elr = 0x2C if syndrome else 0
+            self.check_binary(
+                f"dc_ivac_{name}", with_page_tables(program, {0x7008: descriptor}), args=MMU_ARGS,
+                stdout=(f"X02 = 0x{expected_far:016x}", f"X03 = 0x{syndrome:016x}",
+                        f"X04 = 0x{expected_elr:016x}", "Halted=yes (code=0, HLT/SVC) | EL=1"),
+            )
+
+    def test_el0_dc_ivac_is_undefined_with_uci_enabled(self):
+        program = EL1_BOOT + instructions(
+            0xD2A08001,  # MOVZ X1, #0x400, LSL #16 (SCTLR_EL1.UCI)
+            0xD5181001,  # MSR SCTLR_EL1, X1
+            0x10000080,  # ADR X0, user entry (0x20)
+            0xD5184020,  # MSR ELR_EL1, X0
+            0xD518401F,  # MSR SPSR_EL1, XZR
+            ERET,
+            0xD5087620,  # DC IVAC, X0
+            HLT_0,
+        )
+        program = program.ljust(0xC00, b"\0") + READ_ABORT_REGISTERS + SKIP_FAULTING_INSTRUCTION
+        self.check_binary(
+            "el0_dc_ivac_undefined", program, args=MMU_ARGS,
+            stdout=("X03 = 0x0000000002000000", "X04 = 0x0000000000000020",
+                    "Halted=yes (code=0, HLT/SVC) | EL=0"),
         )
 
     def test_el0_dc_civac_access_follows_sctlr_uci(self):
@@ -768,6 +840,9 @@ class CliTests(unittest.TestCase):
             ("msr_vbar", 0xD518C000),       # MSR VBAR_EL1, X0
             ("mrs_far", 0xD5386002),        # MRS X2, FAR_EL1
             ("msr_far", 0xD5186000),        # MSR FAR_EL1, X0
+            ("mrs_cpacr", 0xD5381042),      # MRS X2, CPACR_EL1
+            ("msr_cpacr", 0xD518105F),      # MSR CPACR_EL1, XZR
+            ("tlbi_vmalle1", TLBI_VMALLE1),
         )
         for name, word in cases:
             program = (EL0_BOOT + instructions(word, HLT_42)).ljust(0xC00, b"\0") + instructions(
@@ -780,6 +855,26 @@ class CliTests(unittest.TestCase):
                 stdout=("X03 = 0x0000000002000000", "X04 = 0x0000000000000018",
                         "Halted=yes (code=0, HLT/SVC) | EL=1"),
             )
+
+    def test_cpacr_el1_reads_writes_and_clears_fpen(self):
+        self.check_binary(
+            "cpacr_el1", instructions(
+                0xD5381042,  # MRS X2, CPACR_EL1 (initial value)
+                0x92800001,  # MOVN X1, #0 (all bits set)
+                0xD5181041,  # MSR CPACR_EL1, X1
+                0xD5381043,  # MRS X3, CPACR_EL1 (only FPEN survives)
+                0xD2A00201,  # MOVZ X1, #0x10, LSL #16 (FPEN = 0b01)
+                0xD5181041,  # MSR CPACR_EL1, X1
+                0xD5381044,  # MRS X4, CPACR_EL1
+                0xD518105F,  # MSR CPACR_EL1, XZR (Linux boot initialization)
+                0xD5381045,  # MRS X5, CPACR_EL1
+                HLT_0,
+            ),
+            stdout=("X02 = 0x0000000000000000", "X03 = 0x0000000000300000",
+                    "X04 = 0x0000000000100000", "X05 = 0x0000000000000000",
+                    "Cycles=10 | Halted=yes (code=0, HLT/SVC) | EL=1"),
+            trace_text="PC=0x001c | INSN=0xd518105f | +1 cyc | EL=1",
+        )
 
     def test_far_el1_can_be_written_in_el1(self):
         self.check_binary(

@@ -110,6 +110,8 @@ namespace cu::arm64{
     constexpr inline std::uint8_t sys_op_mrs   = 6;
     constexpr inline std::uint8_t sys_op_eret  = 7;
     constexpr inline std::uint8_t sys_op_dc_civac = 8;
+    constexpr inline std::uint8_t sys_op_dc_ivac  = 9;
+    constexpr inline std::uint8_t sys_op_tlbi_vmalle1 = 10;
 
     struct cu_sys_t{
         bits_t<16> imm16; // 예외 즉시값 또는 MRS/MSR의 시스템 레지스터 번호
@@ -531,6 +533,7 @@ namespace cu::arm64{
 
         enum SystemRegister : std::uint16_t {
             sysreg_sctlr_el1   = 0x4080,
+            sysreg_cpacr_el1   = 0x4082,
             sysreg_ttbr0_el1   = 0x4100,
             sysreg_ttbr1_el1   = 0x4101,
             sysreg_tcr_el1     = 0x4102,
@@ -562,7 +565,10 @@ namespace cu::arm64{
         static constexpr std::uint64_t user_mask_access = 1ULL << 9;
         static constexpr std::uint64_t user_cache_type_access = 1ULL << 15; // SCTLR_EL1.UCT
         static constexpr std::uint64_t user_cache_maintenance = 1ULL << 26; // SCTLR_EL1.UCI
+        static constexpr std::uint32_t cpacr_fpen_mask = 3U << 20; // CPACR_EL1.FPEN
         static constexpr std::uint32_t dc_civac_encoding = 0xd50b7e20U; // SYS #3, C7, C14, #1, Xt
+        static constexpr std::uint32_t dc_ivac_encoding  = 0xd5087620U; // SYS #0, C7, C6, #1, Xt
+        static constexpr std::uint32_t tlbi_vmalle1_encoding = 0xd508871fU; // SYS #0, C8, C7, #0, XZR
         static constexpr std::uint32_t cache_line_words_log2 = 4; // 64 bytes, or 16 words
         static constexpr std::uint32_t cache_type_register = (1U << 31) | (1U << 24) // RES1, CWG
             | (cache_line_words_log2 << 16) | (3U << 14) | cache_line_words_log2; // DminLine, PIPT, IminLine
@@ -648,6 +654,7 @@ namespace cu::arm64{
         std::uint64_t far_el1_ = 0;
         std::uint32_t spsr_el1_ = 0;
         std::uint32_t esr_el1_ = 0;
+        std::uint32_t cpacr_el1_ = 0;
         bool memory_fault_exceptions_ = false;
         MemoryBus bus_;
         mmu::Stage1 mmu_;
@@ -853,6 +860,7 @@ namespace cu::arm64{
         std::uint64_t read_system_register(SystemRegister reg) const {
             switch(reg){
             case sysreg_sctlr_el1:  return mmu_.sctlr;
+            case sysreg_cpacr_el1:  return cpacr_el1_;
             case sysreg_ttbr0_el1:  return mmu_.ttbr0;
             case sysreg_ttbr1_el1:  return mmu_.ttbr1;
             case sysreg_tcr_el1:    return mmu_.tcr;
@@ -882,6 +890,7 @@ namespace cu::arm64{
         void write_system_register(SystemRegister reg, std::uint64_t value){
             switch(reg){
             case sysreg_sctlr_el1: mmu_.sctlr = value; break;
+            case sysreg_cpacr_el1: cpacr_el1_ = static_cast<std::uint32_t>(value) & cpacr_fpen_mask; break;
             case sysreg_ttbr0_el1: mmu_.ttbr0 = value; break;
             case sysreg_ttbr1_el1: mmu_.ttbr1 = value; break;
             case sysreg_tcr_el1:   mmu_.tcr = value; break;
@@ -956,21 +965,38 @@ namespace cu::arm64{
                 clear_exclusive();
                 commit_register(pc_reg_, next_pc);
                 break;
-            case sys_op_dc_civac: {
+            case sys_op_tlbi_vmalle1:
+                if(exception_level() == 0){
+                    take_synchronous_exception(pc, esr_a64);
+                } else {
+                    // The stage-1 MMU walks the page tables on every access.
+                    commit_register(pc_reg_, next_pc);
+                }
+                break;
+            case sys_op_dc_civac:
+            case sys_op_dc_ivac: {
+                const bool invalidate_only = operation == sys_op_dc_ivac;
                 const bool user = exception_level() == 0;
-                if(user && (mmu_.sctlr & user_cache_maintenance) == 0){
-                    const bits_t<5> rt(decoded.options.data >> opt_rd_offset);
-                    take_synchronous_exception(pc, system_access_syndrome(dc_civac_encoding >> 5,
-                        static_cast<std::uint32_t>(rt.data), false));
-                    break;
+                if(user){
+                    if(invalidate_only){
+                        take_synchronous_exception(pc, esr_a64); // DC IVAC is undefined at EL0.
+                        break;
+                    }
+                    if((mmu_.sctlr & user_cache_maintenance) == 0){
+                        const bits_t<5> rt(decoded.options.data >> opt_rd_offset);
+                        take_synchronous_exception(pc, system_access_syndrome(dc_civac_encoding >> 5,
+                            static_cast<std::uint32_t>(rt.data), false));
+                        break;
+                    }
                 }
                 const auto address = decoded.op1.data;
-                const auto translation = mmu_.translate(bus_, address, mmu::Access::read, user);
+                const auto access = invalidate_only ? mmu::Access::write : mmu::Access::read;
+                const auto translation = mmu_.translate(bus_, address, access, user);
                 if(translation.fault != mmu::no_fault){
                     // Cache maintenance aborts report CM=1 and WnR=1.
                     return handle_data_fault(address, translation.fault, true, esr_cache_maintenance);
                 }
-                // Stores already reach the bus directly, so there is no cached data to clean.
+                // Memory accesses go directly to the bus, so the address checks complete the operation.
                 commit_register(pc_reg_, next_pc);
                 break;
             }
@@ -1821,13 +1847,22 @@ namespace cu::arm64{
             res_daif.sys.imm16 = bits_t<16>(((command.data >> 8) & 0xf) | (command.get_bit(5) << 4));
 
             const auto is_dc_civac = bits_equal<27>(bits_t<27>(command.data >> 5), dc_civac_encoding >> 5);
-            cu_result_t res_dc_civac;
-            if (!Direct || is_dc_civac) {
+            const auto is_dc_ivac = bits_equal<27>(bits_t<27>(command.data >> 5), dc_ivac_encoding >> 5);
+            const std::uint8_t is_dc = is_dc_civac | is_dc_ivac;
+            cu_result_t res_dc;
+            if (!Direct || is_dc) {
                 const bits_t<5> rt(command.data);
-                res_dc_civac.op1 = read1(bits_t<6>(rt.data));
-                res_dc_civac.options = make_options(alu_add, rt, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00);
-                res_dc_civac.sys.ctrl = make_sys_ctrl(0x01, sys_op_dc_civac);
+                const auto operation = mux_bits<4>(bits_t<4>(sys_op_dc_civac), bits_t<4>(sys_op_dc_ivac), is_dc_ivac);
+                res_dc.op1 = read1(bits_t<6>(rt.data));
+                res_dc.options = make_options(alu_add, rt, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00);
+                res_dc.sys.ctrl = make_sys_ctrl(0x01, static_cast<std::uint8_t>(operation.data));
             }
+
+            // Treat non-XZR Rt encodings as XZR, as permitted by the architecture.
+            const auto is_tlbi_vmalle1 = bits_equal<27>(bits_t<27>(command.data >> 5), tlbi_vmalle1_encoding >> 5);
+            cu_result_t res_tlbi_vmalle1;
+            res_tlbi_vmalle1.options = make_options(alu_add, zr_reg, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00);
+            res_tlbi_vmalle1.sys.ctrl = make_sys_ctrl(0x01, sys_op_tlbi_vmalle1);
 
             // 8) MRS / MSR (시스템 레지스터)
             //    bits[31:22] == 1101010100, bit20 == 1, L=bit21 (1=MRS, 0=MSR)
@@ -1836,6 +1871,7 @@ namespace cu::arm64{
             const auto is_mrs = command.get_bit(21);
             const bits_t<15> sysreg_id(command.data >> 5);
             const std::uint8_t known_reg = bits_equal<15>(sysreg_id, sysreg_sctlr_el1)
+                | bits_equal<15>(sysreg_id, sysreg_cpacr_el1)
                 | bits_equal<15>(sysreg_id, sysreg_ttbr0_el1)
                 | bits_equal<15>(sysreg_id, sysreg_ttbr1_el1)
                 | bits_equal<15>(sysreg_id, sysreg_tcr_el1)
@@ -1884,7 +1920,8 @@ namespace cu::arm64{
             result = mux_cu_result(result, res_nop,       is_nop_sys);
             result = mux_cu_result(result, res_clrex,     is_clrex);
             result = mux_cu_result(result, res_daif,      is_daif);
-            result = mux_cu_result(result, res_dc_civac,  is_dc_civac);
+            result = mux_cu_result(result, res_dc,        is_dc);
+            result = mux_cu_result(result, res_tlbi_vmalle1, is_tlbi_vmalle1);
             result = mux_cu_result(result, res_sysreg,   is_register_access);
             result = mux_cu_result(result, res_eret,     is_eret);
             return result;
