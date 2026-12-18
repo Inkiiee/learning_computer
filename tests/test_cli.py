@@ -554,17 +554,22 @@ class CliTests(unittest.TestCase):
                         "Halted=yes (code=0, HLT/SVC) | EL=0"),
             )
 
-    def test_id_aa64dfr0_el1_read_only_boot_value(self):
-        self.check_binary(
-            "id_aa64dfr0_el1_read", instructions(MOV_X1_1, 0xD5380501, HLT_0),  # MRS X1, ID_AA64DFR0_EL1
-            stdout=("X01 = 0x0000000000000000", "Cycles=3 | Halted=yes (code=0, HLT/SVC) | EL=1"),
-            trace_text="PC=0x0004 | INSN=0xd5380501 | +1 cyc | EL=1",
-        )
-        self.check_binary(
-            "id_aa64dfr0_el1_write", instructions(0xD5180501),  # MSR S3_0_C0_C5_0, X1
-            exit_code=1, stdout="Cycles=0 | Halted=no",
-            stderr="PC=0x0: unsupported instruction 0xd5180501",
-        )
+    def test_arm64_feature_id_registers_are_read_only(self):
+        for name, read_word, value in (
+            ("id_aa64dfr0_el1", 0xD5380501, 0),
+            ("id_aa64pfr0_el1", 0xD5380401, 0x00FF0011),
+        ):
+            self.check_binary(
+                f"{name}_read", instructions(MOV_X1_1, read_word, HLT_0),
+                stdout=(f"X01 = 0x{value:016x}", "Cycles=3 | Halted=yes (code=0, HLT/SVC) | EL=1"),
+                trace_text=f"PC=0x0004 | INSN=0x{read_word:08x} | +1 cyc | EL=1",
+            )
+            write_word = read_word & ~(1 << 21)  # Change the MRS encoding to MSR.
+            self.check_binary(
+                f"{name}_write", instructions(write_word),
+                exit_code=1, stdout="Cycles=0 | Halted=no",
+                stderr=f"PC=0x0: unsupported instruction 0x{write_word:08x}",
+            )
 
     def test_ctr_el0_read_only_cache_type(self):
         self.check_binary(
@@ -857,6 +862,7 @@ class CliTests(unittest.TestCase):
             ("mrs_mdscr", 0xD5300242),      # MRS X2, MDSCR_EL1
             ("msr_mdscr", 0xD5100241),      # MSR MDSCR_EL1, X1
             ("mrs_id_aa64dfr0", 0xD5380502),  # MRS X2, ID_AA64DFR0_EL1
+            ("mrs_id_aa64pfr0", 0xD5380402),  # MRS X2, ID_AA64PFR0_EL1
             ("tlbi_vmalle1", TLBI_VMALLE1),
         )
         for name, word in cases:

@@ -211,7 +211,7 @@ dtc -I dts -O dtb -o "$work/board.dtb" examples/linux_boot/board.dts
 ./arm64_cpu --perf --linux "$work/Image" --dtb "$work/board.dtb" --trace --max-cycles 100000
 ```
 
-검증에 사용한 Debian `6.12.117+deb13-arm64`의 Image SHA-256은 `0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65`입니다. `--perf --trace`에서 커널은 `DC CIVAC`, `DC IVAC`, `TLBI VMALLE1`과 `CPACR_EL1` 및 `MDSCR_EL1` 쓰기를 통과합니다. `ID_AA64DFR0_EL1`에서 임시 값 0을 읽어 `PMUSERENR_EL0` 초기화를 건너뜁니다. 31,851사이클을 완료한 시점에 `PC=0x41d24958`(`Image+0x1d24958`)에서 첫 미지원 명령 `MRS X1, ID_AA64PFR0_EL1`(`0xd5380401`)을 만납니다. [Linux CPU 초기화 코드](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/mm/proc.S#L423-L431), [PMU·AMU 초기화 매크로](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/include/asm/assembler.h)
+검증에 사용한 Debian `6.12.117+deb13-arm64`의 Image SHA-256은 `0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65`입니다. `--perf --trace`에서 커널은 `DC CIVAC`, `DC IVAC`, `TLBI VMALLE1`과 `CPACR_EL1` 및 `MDSCR_EL1` 쓰기를 통과합니다. `ID_AA64DFR0_EL1`과 `ID_AA64PFR0_EL1`을 읽고 PMU·AMU 접근 제어 레지스터의 초기화를 건너뜁니다. 31,861사이클을 완료한 시점에 `PC=0x41d24984`(`Image+0x1d24984`)에서 첫 미지원 명령 `MRS X9, MIDR_EL1`(`0xd5380009`)을 만납니다. [Linux CPU 초기화 코드](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/mm/proc.S#L423-L454), [PMU·AMU 초기화 매크로](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/include/asm/assembler.h)
 
 ## CLI 회귀 테스트
 

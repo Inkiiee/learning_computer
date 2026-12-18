@@ -151,6 +151,8 @@ EL0의 `ERET`이나 EL1 전용 시스템 레지스터 접근은 미정의 명령
 
 `ID_AA64DFR0_EL1`은 EL1에서 읽을 수 있으며, 현재 리눅스 부팅 검증용 임시 값 0을 반환합니다. `PMUVer=0`은 PMU 미구현을 뜻하며, 이 값에 포함된 `DebugVer=0`은 Arm 명세의 예약값입니다. EL0 읽기는 미정의 명령 예외를 발생시킵니다. [Arm `ID_AA64DFR0_EL1` 명세](https://support.arm.com/documentation/ddi0601/2025-06/AArch64-Registers/ID-AA64DFR0-EL1--AArch64-Debug-Feature-Register-0?lang=en)
 
+`ID_AA64PFR0_EL1`은 EL1에서 `0x0000000000ff0011`을 반환합니다. `EL0=1`, `EL1=1`은 두 예외 레벨에서 AArch64를 지원한다는 뜻이며 `FP=0xf`, `AdvSIMD=0xf`는 해당 연산이 미구현임을 뜻합니다. EL2·EL3와 AMU 필드는 0입니다. GICv2는 메모리 매핑 인터페이스로 접근하므로 GIC 시스템 레지스터 필드도 0입니다. EL0 읽기는 미정의 명령 예외를 발생시킵니다. [Arm `ID_AA64PFR0_EL1` 명세](https://support.arm.com/documentation/ddi0601/2026-03/AArch64-Registers/ID-AA64PFR0-EL1--AArch64-Processor-Feature-Register-0)
+
 ### 6.2 가상 타이머와 GICv2 IRQ
 
 가상 카운터는 시뮬레이션 사이클마다 한 틱씩 증가합니다. `CNTFRQ_EL0`의 초기값은 1MHz이며, 호스트 통계의 사이클 초기화와 별도로 카운터가 계속 진행합니다. `CNTV_TVAL_EL0`은 부호 있는 32비트 상대 시간, `CNTV_CVAL_EL0`은 절대 비교값입니다. `CNTV_CTL_EL0`의 `ENABLE`·`IMASK`와 만료 상태에 따라 GIC의 PPI 27에 레벨 신호를 보냅니다. [Arm 가상 타이머 명세](https://support.arm.com/documentation/ddi0601/2024-03/AArch64-Registers/CNTV-TVAL-EL0--Counter-timer-Virtual-Timer-TimerValue-Register)

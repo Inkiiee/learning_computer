@@ -52,8 +52,8 @@ OS 커널 실행에 필요한 특권 모델과 가상 메모리를 추가하는 
 Phase 3 위에 리눅스 커널 전용 요구 사항과 실행 속도 문제를 해결하는 단계입니다.
 
 1. **CPU 시스템 레지스터와 캐시 유지 명령**
-   - `CTR_EL0` 읽기는 명령·데이터 캐시 라인 크기를 64바이트로 보고합니다. Debian 커널은 `ID_AA64DFR0_EL1`의 임시 값 0을 읽고 `MRS X1, ID_AA64PFR0_EL1`에서 멈춥니다. 부팅 트레이스는 `docs/README.md`의 리눅스 커널 진입 절에서 재현할 수 있습니다.
-   - `ID_AA64DFR0_EL1`의 임시 값을 디버그 구현에 맞게 갱신하고, `ID_AA64PFR0_EL1` 등 나머지 `ID_AA64*` 레지스터와 `MIDR_EL1`, `MPIDR_EL1`, `DCZID_EL0`, `CLIDR_EL1`, `CSSELR_EL1`, `CCSIDR_EL1`을 구현합니다.
+   - `CTR_EL0` 읽기는 명령·데이터 캐시 라인 크기를 64바이트로 보고합니다. Debian 커널은 `ID_AA64DFR0_EL1`과 `ID_AA64PFR0_EL1`을 읽고 `MRS X9, MIDR_EL1`에서 멈춥니다. 부팅 트레이스는 `docs/README.md`의 리눅스 커널 진입 절에서 재현할 수 있습니다.
+   - `ID_AA64DFR0_EL1`의 임시 값을 디버그 구현에 맞게 갱신하고, `MIDR_EL1`, `MPIDR_EL1`, `DCZID_EL0`, `CLIDR_EL1`, `CSSELR_EL1`, `CCSIDR_EL1`과 나머지 `ID_AA64*` 레지스터를 구현합니다.
    - `IC IALLU`와 `DC ZVA`(메모리 블록 0 채우기) 구현.
 2. **AArch64 리눅스 부트 프로토콜 + DTB + initramfs**
    - 1GiB RAM에 커널 `Image`와 DTB를 적재하고, 정해진 레지스터 상태로 EL1에서 실행하는 `--linux` 경로를 구현했습니다.

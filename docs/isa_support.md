@@ -47,6 +47,7 @@
 | Architectural Feature Access | `MRS`, `MSR` (`CPACR_EL1`) | 1 | EL1에서 `FPEN[21:20]`을 읽고 씀. 초깃값과 나머지 필드의 읽기값은 0. EL0에서는 미정의 명령 예외 발생 |
 | Debug Control | `MRS`, `MSR` (`MDSCR_EL1`) | 1 | EL1에서 `MDE`, `KDE`, `TDCC`, `SS`를 읽고 씀. EL0에서는 미정의 명령 예외 발생 |
 | Debug Feature ID | `MRS Xt, ID_AA64DFR0_EL1` | 1 | EL1 읽기는 부팅 검증용 임시 값 0을 반환. EL0 읽기는 미정의 명령 예외 발생 |
+| Processor Feature ID | `MRS Xt, ID_AA64PFR0_EL1` | 1 | EL1에서 `0x0000000000ff0011`을 읽음. AArch64 EL0·EL1을 보고하며 FP·AdvSIMD는 미구현. EL0 읽기는 미정의 명령 예외 발생 |
 | Cache Type | `MRS Xt, CTR_EL0` | 1 | 명령·데이터 캐시 라인을 각각 64바이트로 보고. EL0 읽기는 `SCTLR_EL1.UCT`로 제어 |
 | Cache Maintenance | `DC CIVAC, Xt`, `DC IVAC, Xt` | 1 | `DC CIVAC`은 `SCTLR_EL1.UCI`에 따라 EL0에서 실행 가능. `DC IVAC`은 EL1 전용이며 MMU 쓰기 권한을 검사. 주소 변환이나 권한 검사 실패는 캐시 유지 Data Abort로 전달 |
 | TLB Maintenance | `TLBI VMALLE1` | 1 | EL1에서 실행하며 EL0에서는 미정의 명령 예외 발생. 현재 MMU는 주소 변환마다 페이지 테이블을 읽음 |
